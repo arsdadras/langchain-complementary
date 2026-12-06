@@ -1,5 +1,5 @@
 """
-Hierarchical subagent Team abstraction over DeepAgents.
+Hierarchical subagent Team abstraction over native langcomp Agents and DeepAgents.
 Supports arbitrary nesting, cycle protection, and uniform transitive inheritance across team trees.
 """
 
@@ -7,12 +7,24 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
+from langcomp.core.agent import Agent, create_agent
 from langcomp.errors import ConfigurationError
+from langcomp.middleware.base import AgentMiddleware
+from langcomp.swarm.pool import SubAgent
 
 _DEFAULT_SYSTEM_PROMPT = "You are a helpful assistant."
 _MAX_TEAM_DEPTH = 32
+
+
+def _validate_no_langcomp_middleware(middleware: Sequence[Any]) -> None:
+    for mw in middleware:
+        if isinstance(mw, AgentMiddleware):
+            raise ConfigurationError(
+                "langcomp.AgentMiddleware instances are not compatible with "
+                "backend='deepagents'; use backend='langcomp' or DeepAgents-native middleware."
+            )
 
 
 @dataclass
@@ -21,8 +33,9 @@ class Team:
 
     Every optional field (``system_prompt``, ``tools``, ``model``, ``skills``,
     ``middleware``) inherits transitively from its parent Team unless explicitly
-    overridden. Requires the optional ``deepagents`` package only when ``compile()``
-    is called.
+    overridden. Defaults to ``backend="langcomp"`` (native :class:`Agent`
+    compilation with zero optional dependencies); ``backend="deepagents"``
+    requires the optional ``deepagents`` package.
     """
 
     name: str
@@ -103,6 +116,7 @@ class Team:
             )
 
         resolved = self._resolve_from_context(inherited)
+        _validate_no_langcomp_middleware(resolved["middleware"])
         effective_model = resolved["model"] if resolved["model"] is not None else fallback_model
         resolved["model"] = effective_model
 
@@ -133,6 +147,92 @@ class Team:
             entry["skills"] = resolved["skills"]
         return entry
 
+    def _resolve_own_model(self, resolved: dict[str, Any], model: Any | None) -> Any:
+        own_model = model if model is not None else resolved.get("model")
+        if own_model is None:
+            own_model = self.model
+        if own_model is None:
+            raise ValueError(
+                f"Team {self.name!r} requires a model (either on Team.model or passed to compile(model=...))."
+            )
+        return own_model
+
+    def _validate_deepagents_middleware_tree(
+        self,
+        inherited: dict[str, Any] | None = None,
+        *,
+        _visited: frozenset[int] | None = None,
+    ) -> None:
+        visited = _visited or frozenset()
+        if id(self) in visited:
+            raise ConfigurationError(
+                f"Cycle detected in Team hierarchy involving {self.name!r}."
+            )
+        next_visited = visited | {id(self)}
+        resolved = self._resolve_from_context(inherited)
+        _validate_no_langcomp_middleware(resolved["middleware"])
+        for child in self.children:
+            child._validate_deepagents_middleware_tree(resolved, _visited=next_visited)
+
+    def _compile_langcomp(
+        self,
+        resolved: dict[str, Any],
+        *,
+        model: Any | None,
+        checkpointer: Any = None,
+        _visited: frozenset[int] | None = None,
+        _depth: int = 0,
+        **root_kwargs: Any,
+    ) -> Agent:
+        visited = _visited or frozenset()
+        if id(self) in visited:
+            raise ConfigurationError(
+                f"Cycle detected in Team hierarchy involving {self.name!r}."
+            )
+        if _depth > _MAX_TEAM_DEPTH:
+            raise ConfigurationError(
+                f"Team hierarchy exceeds maximum nesting depth of {_MAX_TEAM_DEPTH}."
+            )
+        next_visited = visited | {id(self)}
+
+        if resolved["skills"] is not None:
+            raise ConfigurationError(
+                "Team.skills is only supported with backend='deepagents'."
+            )
+
+        self._validate_children()
+        own_model = self._resolve_own_model(resolved, model)
+        effective_inherited = {**resolved, "model": own_model}
+
+        child_tools = []
+        for child in self.children:
+            child_resolved = child._resolve_from_context(effective_inherited)
+            child_agent = child._compile_langcomp(
+                child_resolved,
+                model=child_resolved["model"],
+                checkpointer=None,
+                _visited=next_visited,
+                _depth=_depth + 1,
+            )
+            child_tools.append(
+                SubAgent(
+                    name=child.name,
+                    description=child.description,
+                    agent_instance=child_agent,
+                ).as_tool()
+            )
+
+        extra_kwargs = root_kwargs if _depth == 0 else {}
+        return create_agent(
+            model=own_model,
+            tools=[*resolved["tools"], *child_tools],
+            system_prompt=resolved["system_prompt"],
+            middleware=resolved["middleware"],
+            name=self.name,
+            checkpointer=checkpointer if _depth == 0 else None,
+            **extra_kwargs,
+        )
+
     def _compile_resolved(
         self,
         resolved: dict[str, Any],
@@ -152,14 +252,9 @@ class Team:
             )
         next_visited = visited | {id(self)}
 
+        _validate_no_langcomp_middleware(resolved["middleware"])
         self._validate_children()
-        own_model = model if model is not None else resolved.get("model")
-        if own_model is None:
-            own_model = self.model
-        if own_model is None:
-            raise ValueError(
-                f"Team {self.name!r} requires a model (either on Team.model or passed to compile(model=...))."
-            )
+        own_model = self._resolve_own_model(resolved, model)
 
         effective_inherited = {**resolved, "model": own_model}
 
@@ -194,15 +289,42 @@ class Team:
         *,
         model: Any | None = None,
         checkpointer: Any = None,
+        backend: Literal["langcomp", "deepagents"] = "langcomp",
         **root_kwargs: Any,
     ) -> Any:
-        """Compile this Team into a runnable DeepAgents graph.
+        """Compile this Team into a native :class:`Agent` or a DeepAgents graph.
+
+        Args:
+            model: Optional model override applied to the root and inherited by children.
+            checkpointer: Optional checkpointer attached to the root agent/graph.
+            backend: Compilation backend (``"langcomp"`` by default, or ``"deepagents"``).
+            **root_kwargs: Additional backend-specific keyword arguments forwarded to
+                the root compiler.
 
         Raises:
-            ImportError: If the optional ``deepagents`` package is not installed.
-            ConfigurationError: If a cycle is detected in ``children``.
+            ImportError: If ``backend="deepagents"`` and the optional ``deepagents``
+                package is not installed.
+            ConfigurationError: If ``backend`` is unknown, a cycle is detected,
+                ``skills`` is set on ``backend="langcomp"``, or ``AgentMiddleware``
+                instances are passed to ``backend="deepagents"``.
             ValueError: If no model is configured or sibling names conflict.
         """
+        if backend not in ("langcomp", "deepagents"):
+            raise ConfigurationError(
+                f"Unknown Team backend {backend!r}; expected 'langcomp' or 'deepagents'."
+            )
+
+        resolved = self._resolve_from_context(None)
+
+        if backend == "langcomp":
+            return self._compile_langcomp(
+                resolved,
+                model=model,
+                checkpointer=checkpointer,
+                **root_kwargs,
+            )
+
+        self._validate_deepagents_middleware_tree()
         try:
             from deepagents import CompiledSubAgent, create_deep_agent
         except ImportError as exc:
@@ -211,7 +333,6 @@ class Team:
                 "Install it with: pip install 'langcomp[deepagents]'"
             ) from exc
 
-        resolved = self._resolve_from_context(None)
         return self._compile_resolved(
             resolved,
             model=model,

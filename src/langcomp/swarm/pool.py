@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from langchain_core.messages import BaseMessage
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -29,13 +30,37 @@ def _is_async_callable(fn: Any) -> bool:
     )
 
 
+_SAFE_CONFIG_KEYS = (
+    "callbacks",
+    "tags",
+    "metadata",
+    "run_name",
+    "max_concurrency",
+    "recursion_limit",
+)
+
+
 def _merge_subagent_config(
     name: str,
     thread_id: str | None,
     config: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    merged = dict(config or {})
-    configurable = dict(merged.get("configurable") or {})
+    merged: dict[str, Any] = {}
+    if config:
+        for key in _SAFE_CONFIG_KEYS:
+            if key in config and config[key] is not None:
+                merged[key] = config[key]
+    raw_configurable = config.get("configurable") if config else None
+    configurable: dict[str, Any] = {}
+    if isinstance(raw_configurable, Mapping):
+        configurable = {
+            k: v
+            for k, v in raw_configurable.items()
+            if not (
+                isinstance(k, str)
+                and (k.startswith("__pregel") or k.startswith("checkpoint"))
+            )
+        }
     configurable["thread_id"] = thread_id or f"subagent_{name}_{uuid.uuid4().hex}"
     merged["configurable"] = configurable
     return merged
@@ -152,11 +177,11 @@ class SubAgent(BaseModel):
         sub_run = self.run
         sub_arun = self.arun
 
-        def _sync_delegate(task_description: str) -> str:
-            return sub_run(task_description)
+        def _sync_delegate(task_description: str, config: RunnableConfig) -> str:
+            return sub_run(task_description, config=config)
 
-        async def _async_delegate(task_description: str) -> str:
-            return await sub_arun(task_description)
+        async def _async_delegate(task_description: str, config: RunnableConfig) -> str:
+            return await sub_arun(task_description, config=config)
 
         return StructuredTool.from_function(
             func=_sync_delegate,
