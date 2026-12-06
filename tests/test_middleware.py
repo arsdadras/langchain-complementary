@@ -906,3 +906,185 @@ def test_auto_summarizer_middleware_lru_cache_thread_safety_and_tool_call_finger
         AutoSummarizerMiddleware(cache_size=-1)
     with pytest.raises(ConfigurationError, match="cache_size"):
         AutoSummarizerMiddleware(cache_size=True)  # type: ignore[arg-type]
+
+
+async def test_async_auto_summarizer_cache_and_async_tool_guard_fallback() -> None:
+    calls = 0
+
+    async def async_sum(text: str) -> str:
+        nonlocal calls
+        calls += 1
+        return f"ASYNC_SUM({len(text)})"
+
+    mw = AutoSummarizerMiddleware(
+        trigger_threshold=2,
+        keep_recent=1,
+        summarizer_func=async_sum,
+        cache_size=4,
+    )
+    hist = [HumanMessage("first"), HumanMessage("second"), HumanMessage("latest")]
+
+    fake_model = FakeModel(script=["a1", "a2"])
+    ag = create_agent(model=fake_model, middleware=[mw])
+    res1 = await ag.ainvoke(hist)
+    res2 = await ag.ainvoke(hist)
+    assert res1["messages"][-1].content == "a1"
+    assert res2["messages"][-1].content == "a2"
+    assert calls == 1
+
+    sent = fake_model.calls[1]
+    assert isinstance(sent[0], SystemMessage)
+    assert "ASYNC_SUM(" in str(sent[0].content)
+
+    # Sync invoke() with uncached history and async summarizer_func raises TypeError
+    ag_sync = create_agent(model=FakeModel(script=["sync"]), middleware=[mw])
+    uncached_hist = [HumanMessage("sync-1"), HumanMessage("sync-2"), HumanMessage("sync-3")]
+    with pytest.raises(TypeError, match="Async summarizer_func"):
+        ag_sync.invoke(uncached_hist)
+
+    # Async ToolGuardMiddleware retries async-failing @tool and returns fallback
+    flaky_calls = 0
+
+    @tool
+    async def flaky_async_tool() -> str:
+        """Async tool that always fails."""
+        nonlocal flaky_calls
+        flaky_calls += 1
+        raise RuntimeError("async boom")
+
+    fake_guard = FakeModel(
+        script=[
+            AIMessage("", tool_calls=[{"id": "c1", "name": "flaky_async_tool", "args": {}}]),
+            AIMessage("Recovered."),
+        ]
+    )
+    ag_guard = create_agent(
+        model=fake_guard,
+        tools=[flaky_async_tool],
+        middleware=[
+            ToolGuardMiddleware(
+                max_retries=2,
+                fallback_output="async-fallback-value",
+                retry_delay_seconds=0.001,
+            )
+        ],
+    )
+    res_guard = await ag_guard.ainvoke("run")
+    tool_msg = next(m for m in res_guard["messages"] if isinstance(m, ToolMessage))
+    assert flaky_calls == 2
+    assert tool_msg.content == "async-fallback-value"
+
+
+async def test_builtin_middleware_async_and_error_edge_branches() -> None:
+    from langcomp.middleware.builtins import _APPROVAL_REJECTED_KEY, _is_approval_rejection
+
+    # _is_approval_rejection via additional_kwargs marker
+    marked_resp = ToolCallResponse(
+        message=ToolMessage(
+            content="blocked",
+            tool_call_id="c1",
+            name="echo_tool",
+            status="error",
+            additional_kwargs={_APPROVAL_REJECTED_KEY: True},
+        ),
+        approval_rejected=False,
+    )
+    assert _is_approval_rejection(marked_resp) is True
+
+    # Sync ApprovalGateMiddleware allows a guarded tool when policy returns True
+    allow_gate = ApprovalGate(approval_func=lambda _n, args: args.get("cmd") == "ls")
+    ag_sync_allow = create_agent(
+        model=FakeModel(
+            script=[
+                AIMessage("", tool_calls=[{"id": "c1", "name": "dangerous_tool", "args": {"cmd": "ls"}}]),
+                AIMessage("Allowed."),
+            ]
+        ),
+        tools=[dangerous_tool],
+        middleware=[ApprovalGateMiddleware(allow_gate, guarded_tools=["dangerous_tool"])],
+    )
+    res_allow = ag_sync_allow.invoke("list")
+    tool_allow = next(m for m in res_allow["messages"] if isinstance(m, ToolMessage))
+    assert tool_allow.content == "executed: ls"
+
+    # Async ApprovalGateMiddleware skips unguarded tools and rejects denied guarded tools
+    async def async_deny_rm(_n: str, args: dict[str, Any]) -> bool:
+        return args.get("cmd") != "rm"
+
+    ag_async_gate = create_agent(
+        model=FakeModel(
+            script=[
+                AIMessage(
+                    "",
+                    tool_calls=[
+                        {"id": "c1", "name": "echo_tool", "args": {"text": "ok"}},
+                        {"id": "c2", "name": "dangerous_tool", "args": {"cmd": "rm"}},
+                    ],
+                ),
+                AIMessage("Handled."),
+            ]
+        ),
+        tools=[echo_tool, dangerous_tool],
+        middleware=[
+            ApprovalGateMiddleware(
+                ApprovalGate(approval_func=async_deny_rm),
+                guarded_tools=["dangerous_tool"],
+            )
+        ],
+    )
+    res_async_gate = await ag_async_gate.ainvoke("run")
+    by_id = {m.tool_call_id: m for m in res_async_gate["messages"] if isinstance(m, ToolMessage)}
+    assert by_id["c1"].content == "echo: ok"
+    assert by_id["c2"].status == "error"
+    assert "PermissionDenied" in str(by_id["c2"].content)
+
+    # ToolGuardMiddleware without fallback returns last error ToolMessage and handles raised exceptions
+    mw_no_fb = ToolGuardMiddleware(max_retries=2, retry_delay_seconds=0.001)
+    req = ToolCallRequest(
+        tool=echo_tool,
+        tool_call={"id": "c_err", "name": "echo_tool", "args": {"text": "x"}},
+        state={},
+    )
+
+    err_resp = ToolCallResponse(
+        message=ToolMessage(content="tool error", tool_call_id="c_err", name="echo_tool", status="error")
+    )
+    sync_err_calls = 0
+
+    def sync_err_handler(_r: ToolCallRequest) -> ToolCallResponse:
+        nonlocal sync_err_calls
+        sync_err_calls += 1
+        return err_resp
+
+    assert mw_no_fb.wrap_tool_call(req, sync_err_handler) is err_resp
+    assert sync_err_calls == 2
+
+    def sync_raise_handler(_r: ToolCallRequest) -> ToolCallResponse:
+        raise RuntimeError("direct sync raise")
+
+    raised_sync_resp = mw_no_fb.wrap_tool_call(req, sync_raise_handler)
+    assert raised_sync_resp.message.status == "error"
+    assert "RuntimeError: direct sync raise" in str(raised_sync_resp.message.content)
+
+    async def async_raise_handler(_r: ToolCallRequest) -> ToolCallResponse:
+        raise RuntimeError("direct async raise")
+
+    raised_async_resp = await mw_no_fb.awrap_tool_call(req, async_raise_handler)
+    assert raised_async_resp.message.status == "error"
+    assert "RuntimeError: direct async raise" in str(raised_async_resp.message.content)
+
+    async def async_reject_handler(_r: ToolCallRequest) -> ToolCallResponse:
+        raise ApprovalRejectedError("denied in async handler")
+
+    with pytest.raises(ApprovalRejectedError, match="denied in async handler"):
+        await mw_no_fb.awrap_tool_call(req, async_reject_handler)
+
+    async_err_calls = 0
+
+    async def async_err_handler(_r: ToolCallRequest) -> ToolCallResponse:
+        nonlocal async_err_calls
+        async_err_calls += 1
+        return err_resp
+
+    assert await mw_no_fb.awrap_tool_call(req, async_err_handler) is err_resp
+    assert async_err_calls == 2

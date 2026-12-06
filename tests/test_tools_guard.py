@@ -5,9 +5,11 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from langchain_core.callbacks import CallbackManagerForToolRun
 from langchain_core.tools import BaseTool, StructuredTool, tool
 
 from langcomp import ApprovalGate, ApprovalRejectedError, ToolExecutionError, ToolGuard
+from langcomp.tools.guard import _is_framework_injected_param
 
 
 class _FlakyCustomTool(BaseTool):
@@ -218,3 +220,116 @@ async def test_approval_gate_wrap_tool_sync_and_async_non_mutating() -> None:
     with pytest.raises(ApprovalRejectedError):
         await gated_async.ainvoke({"record_id": 7, "safe": False})
     assert await gated_async.ainvoke({"record_id": 7, "safe": True}) == "async-deleted:7"
+
+
+class _AsyncCustomBaseTool(BaseTool):
+    name: str = "async_custom_base_tool"
+    description: str = "Custom BaseTool overriding both _run and _arun."
+    calls: int = 0
+    fail_first: bool = True
+
+    def _run(self, query: str) -> str:
+        object.__setattr__(self, "calls", self.calls + 1)
+        if self.fail_first and self.calls == 1:
+            raise RuntimeError("transient sync error")
+        return f"sync:{query}"
+
+    async def _arun(self, query: str) -> str:
+        object.__setattr__(self, "calls", self.calls + 1)
+        if self.fail_first and self.calls == 1:
+            raise RuntimeError("transient async error")
+        return f"async:{query}"
+
+
+async def test_custom_arun_base_tool_guard_approval_and_framework_param_stripping() -> None:
+    # 1. ToolGuard wraps custom BaseTool with both _run and _arun without mutating original
+    tool_inst = _AsyncCustomBaseTool()
+    guard = ToolGuard(max_retries=2, retry_delay_seconds=0.001)
+    guarded = guard.wrap_tool(tool_inst)
+    assert guarded is not tool_inst
+
+    assert await guarded.ainvoke({"query": "hello"}) == "async:hello"
+    assert tool_inst.calls == 0
+    assert guarded.calls == 2
+
+    # Sync _run path with retry_delay_seconds > 0
+    sync_inst = _AsyncCustomBaseTool()
+    guarded_sync = guard.wrap_tool(sync_inst)
+    assert guarded_sync.invoke({"query": "world"}) == "sync:world"
+    assert sync_inst.calls == 0
+    assert guarded_sync.calls == 2
+
+    # 2. ApprovalGate wraps custom BaseTool with async and sync policies
+    async def async_approve(_action: str, params: dict[str, Any]) -> bool:
+        return params.get("query") != "denied"
+
+    gated_async = ApprovalGate(approval_func=async_approve).wrap_tool(
+        _AsyncCustomBaseTool(fail_first=False)
+    )
+    with pytest.raises(ApprovalRejectedError):
+        await gated_async.ainvoke({"query": "denied"})
+    assert await gated_async.ainvoke({"query": "allowed"}) == "async:allowed"
+
+    def sync_approve(_action: str, params: dict[str, Any]) -> bool:
+        return params.get("query") != "denied"
+
+    gated_sync = ApprovalGate(approval_func=sync_approve).wrap_tool(
+        _AsyncCustomBaseTool(fail_first=False)
+    )
+    with pytest.raises(ApprovalRejectedError):
+        gated_sync.invoke({"query": "denied"})
+    assert gated_sync.invoke({"query": "allowed"}) == "sync:allowed"
+
+    # 3. ToolGuard wraps async StructuredTool coroutine and propagates ApprovalRejectedError
+    async_calls = 0
+
+    async def coro_fn(query: str) -> str:
+        nonlocal async_calls
+        async_calls += 1
+        if query == "reject":
+            raise ApprovalRejectedError("denied")
+        if async_calls == 1:
+            raise RuntimeError("retry once")
+        return f"coro:{query}"
+
+    structured_async = StructuredTool.from_function(
+        coroutine=coro_fn, name="coro_tool", description="Async coroutine tool."
+    )
+    guarded_structured = ToolGuard(max_retries=2, retry_delay_seconds=0.001).wrap_tool(
+        structured_async
+    )
+    assert await guarded_structured.ainvoke({"query": "ok"}) == "coro:ok"
+    assert async_calls == 2
+    with pytest.raises(ApprovalRejectedError):
+        await guarded_structured.ainvoke({"query": "reject"})
+    assert async_calls == 3
+
+    # 4. Sync-looking wrapper returning an awaitable raises TypeError in check_approval
+    async def _raw_coro(_action: str, _params: dict[str, Any]) -> bool:
+        return True
+
+    sneaky_gate = ApprovalGate(approval_func=lambda a, p: _raw_coro(a, p))
+    with pytest.raises(TypeError, match="acheck_approval"):
+        sneaky_gate.check_approval("act", {})
+
+    # 5. _is_framework_injected_param checks
+    assert _is_framework_injected_param("run_manager", CallbackManagerForToolRun.get_noop_manager())
+    assert _is_framework_injected_param("run_manager", None)
+    assert _is_framework_injected_param(
+        "config", {"configurable": {"thread_id": "t1"}, "callbacks": []}
+    )
+    assert not _is_framework_injected_param("config", {"env": "prod"})
+    assert not _is_framework_injected_param("other", "value")
+
+    # 6. ApprovalGate._extract_params with **kwargs forwarding and TypeError fallback
+    def kw_fn(a: int, **kwargs: Any) -> int:
+        return a + len(kwargs)
+
+    extracted = ApprovalGate._extract_params(kw_fn, (1,), {"b": 2, "c": 3})
+    assert extracted == {"a": 1, "b": 2, "c": 3}
+
+    def strict_fn(a: int) -> int:
+        return a
+
+    fallback_extracted = ApprovalGate._extract_params(strict_fn, (), {"unexpected": 42})
+    assert fallback_extracted == {"unexpected": 42}
