@@ -9,7 +9,7 @@ import inspect
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, overload
+from typing import Any, Self, overload
 
 from langchain_core.language_models import BaseChatModel, BaseLanguageModel
 from langchain_core.messages import BaseMessage
@@ -20,6 +20,7 @@ from langgraph.types import Command
 from pydantic import BaseModel
 
 from langcomp.core.loop import create_agent_graph
+from langcomp.core.nodes import validate_tool_concurrency
 from langcomp.core.state import SmartState, State
 from langcomp.errors import ConfigurationError
 from langcomp.middleware.base import AgentMiddleware
@@ -165,7 +166,7 @@ class Agent:
         self._state_model = state_model
 
     @classmethod
-    def from_runnable(cls, runnable: Any, name: str = "LangChainAgent") -> Agent:
+    def from_runnable(cls, runnable: Any, name: str = "LangChainAgent") -> Self:
         """Wrap any compiled runnable from LangChain ``create_agent()`` or DeepAgents."""
         return cls(name=name, compiled_graph=runnable, state_schema=None)
 
@@ -333,6 +334,7 @@ class AgentBuilder:
         self._model: BaseChatModel | BaseLanguageModel[Any] | str | None = None
         self._model_kwargs: dict[str, Any] = {}
         self._tools: list[BaseTool | Callable[..., Any]] = []
+        self._max_tool_concurrency: int | None = None
         self._middleware: list[AgentMiddleware] = []
         self._system_prompt: str | None = None
         self._state_fields: dict[str, Any] = {}
@@ -345,25 +347,30 @@ class AgentBuilder:
         self,
         model: BaseChatModel | BaseLanguageModel[Any] | str,
         **model_kwargs: Any,
-    ) -> AgentBuilder:
+    ) -> Self:
         """Set the chat model instance or ``"provider:model"`` spec string."""
         self._model = model
         self._model_kwargs = dict(model_kwargs)
         return self
 
-    def with_model_kwargs(self, **kwargs: Any) -> AgentBuilder:
+    def with_model_kwargs(self, **kwargs: Any) -> Self:
         """Configure additional keyword arguments forwarded to :func:`resolve_model`."""
         self._model_kwargs.update(kwargs)
         return self
 
-    def with_tools(self, tools: Sequence[BaseTool | Callable[..., Any]]) -> AgentBuilder:
+    def with_tools(self, tools: Sequence[BaseTool | Callable[..., Any]]) -> Self:
         self._tools.extend(tools)
+        return self
+
+    def with_tool_concurrency(self, max_concurrency: int | None) -> Self:
+        """Configure maximum concurrent tool executions per turn."""
+        self._max_tool_concurrency = validate_tool_concurrency(max_concurrency)
         return self
 
     def with_middleware(
         self,
         middleware: Sequence[AgentMiddleware],
-    ) -> AgentBuilder:
+    ) -> Self:
         """Attach a sequence of middleware instances or decorated hook functions."""
         self._middleware.extend(middleware)
         return self
@@ -371,19 +378,19 @@ class AgentBuilder:
     def add_middleware(
         self,
         middleware: AgentMiddleware,
-    ) -> AgentBuilder:
+    ) -> Self:
         """Attach a single middleware instance or decorated hook function."""
         self._middleware.append(middleware)
         return self
 
-    def with_system_prompt(self, prompt: str) -> AgentBuilder:
+    def with_system_prompt(self, prompt: str) -> Self:
         self._system_prompt = prompt
         return self
 
     def with_state_schema(
         self,
         extra_fields_or_state: dict[str, Any] | type[State],
-    ) -> AgentBuilder:
+    ) -> Self:
         """Configure custom state fields via a dict or a :class:`State` subclass."""
         if isinstance(extra_fields_or_state, type) and issubclass(
             extra_fields_or_state, State
@@ -405,7 +412,7 @@ class AgentBuilder:
             )
         return self
 
-    def with_checkpointer(self, checkpointer: BaseCheckpointSaver[Any]) -> AgentBuilder:
+    def with_checkpointer(self, checkpointer: BaseCheckpointSaver[Any]) -> Self:
         self._checkpointer = checkpointer
         return self
 
@@ -413,7 +420,7 @@ class AgentBuilder:
         self,
         name_or_node: str | Node,
         func: NodeFn | None = None,
-    ) -> AgentBuilder:
+    ) -> Self:
         """Register a graph node by ``(name, func)`` or by passing a :class:`Node`."""
         if isinstance(name_or_node, Node):
             node_name = name_or_node.name
@@ -436,7 +443,7 @@ class AgentBuilder:
         self,
         start_node: str | Node,
         end_node: str | Node,
-    ) -> AgentBuilder:
+    ) -> Self:
         start_name = start_node.name if isinstance(start_node, Node) else start_node
         end_name = end_node.name if isinstance(end_node, Node) else end_node
         self._edges.append((start_name, end_name))
@@ -469,6 +476,7 @@ class AgentBuilder:
             extra_state_fields=self._state_fields if explicit_schema is None else None,
             state_schema=explicit_schema,
             checkpointer=self._checkpointer,
+            max_tool_concurrency=self._max_tool_concurrency,
             **self._model_kwargs,
         )
 
@@ -483,11 +491,12 @@ class AgentBuilder:
                 or self._middleware
                 or self._system_prompt is not None
                 or self._model_kwargs
+                or self._max_tool_concurrency is not None
             ):
                 raise ValueError(
                     f"AgentBuilder {self.name!r} cannot combine custom nodes with "
-                    f"with_model()/with_tools()/with_middleware()/with_system_prompt(); "
-                    f"use either custom graph nodes or a model-backed agent."
+                    f"with_model()/with_tools()/with_tool_concurrency()/with_middleware()/"
+                    f"with_system_prompt(); use either custom graph nodes or a model-backed agent."
                 )
             self._validate_edges()
             builder: StateGraph[Any, Any, Any, Any] = StateGraph(state_schema)
@@ -535,6 +544,7 @@ def create_agent(
     extra_state_fields: Mapping[str, Any] | None = None,
     state_schema: type[Any] | None = None,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
+    max_tool_concurrency: int | None = None,
     **model_kwargs: Any,
 ) -> Agent:
     """Build and compile a tool-calling :class:`Agent` on a hand-built ``StateGraph``."""
@@ -552,6 +562,7 @@ def create_agent(
         extra_state_fields=extra_state_fields,
         state_schema=explicit_schema,
         checkpointer=checkpointer,
+        max_tool_concurrency=max_tool_concurrency,
         **model_kwargs,
     )
     return Agent(
@@ -570,6 +581,7 @@ def agent(
     middleware: Sequence[AgentMiddleware] | None = None,
     model_kwargs: Mapping[str, Any] | None = None,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
+    max_tool_concurrency: int | None = None,
 ) -> Callable[[Any], Agent]:
     """Decorator for quick agent creation from a node function or LLM configuration.
 
@@ -588,6 +600,8 @@ def agent(
             builder.with_model(model, **(dict(model_kwargs) if model_kwargs else {}))
             if tools:
                 builder.with_tools(tools)
+            if max_tool_concurrency is not None:
+                builder.with_tool_concurrency(max_tool_concurrency)
             if middleware:
                 builder.with_middleware(middleware)
             effective_prompt = system_prompt
@@ -599,9 +613,16 @@ def agent(
                 builder.with_system_prompt(effective_prompt)
             return builder.compile()
 
-        if tools or middleware or system_prompt is not None or model_kwargs:
+        if (
+            tools
+            or middleware
+            or system_prompt is not None
+            or model_kwargs
+            or max_tool_concurrency is not None
+        ):
             raise ConfigurationError(
-                "@agent with tools/middleware/system_prompt/model_kwargs requires 'model'."
+                "@agent with tools/middleware/system_prompt/model_kwargs/"
+                "max_tool_concurrency requires 'model'."
             )
 
         if isinstance(func_or_class, Node):

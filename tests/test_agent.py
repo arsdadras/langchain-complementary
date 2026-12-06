@@ -320,3 +320,16 @@ def test_agent_builder_validation_errors() -> None:
 
     with pytest.raises(TypeError, match="with_state_schema expects"):
         AgentBuilder("BadSchema").with_state_schema("invalid")  # type: ignore[arg-type]
+
+
+def test_agent_builder_HybridConc_rejects_tool_concurrency() -> None:
+    with pytest.raises(ValueError, match="cannot combine custom nodes"):
+        AgentBuilder("HybridConc").add_node("a", lambda s: s).with_tool_concurrency(2).compile()
+
+
+def test_agent_decorator_BadConc_requires_model() -> None:
+    with pytest.raises(ConfigurationError, match="requires 'model'"):
+
+        @agent(name="BadConc", max_tool_concurrency=2)
+        def _bad_conc(state: dict[str, Any]) -> dict[str, Any]:
+            return state

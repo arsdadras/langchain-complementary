@@ -24,6 +24,7 @@ from langcomp.core.nodes import (
     make_before_agent_node,
     make_call_model_node,
     make_tool_node,
+    validate_tool_concurrency,
 )
 from langcomp.core.state import SmartState, extract_schema_reducers, merge_state_schemas
 from langcomp.errors import ApprovalRejectedError, ConfigurationError
@@ -168,6 +169,7 @@ def create_agent_graph(
     extra_state_fields: Mapping[str, Any] | None = None,
     state_schema: type[Any] | None = None,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
+    max_tool_concurrency: int | None = None,
     **model_kwargs: Any,
 ) -> tuple[Any, type[Any]]:
     """Build and compile a raw ``StateGraph`` model/tool loop with sync/async middleware support.
@@ -184,12 +186,16 @@ def create_agent_graph(
             the generated ``SmartState`` schema.
         state_schema: Optional explicit base state schema to extend with middleware schemas.
         checkpointer: Optional LangGraph checkpointer for state persistence.
+        max_tool_concurrency: Optional cap on concurrent tool executions per turn
+            (``None`` = unbounded async ``TaskGroup``, sequential sync; ``1`` = sequential;
+            ``>= 2`` = bounded async ``Semaphore`` / opt-in sync ``ThreadPoolExecutor``).
         **model_kwargs: Extra kwargs forwarded to :func:`resolve_model` when
             ``model`` is a string or ``None``.
 
     Returns:
         A ``(compiled_graph, resolved_state_schema)`` tuple.
     """
+    validated_concurrency = validate_tool_concurrency(max_tool_concurrency)
     if isinstance(model, (BaseChatModel, BaseLanguageModel)):
         if model_kwargs:
             raise ConfigurationError(
@@ -336,6 +342,7 @@ def create_agent_graph(
                 wrapped_tool_handler,
                 wrapped_async_tool_handler,
                 reducers=reducers,
+                max_concurrency=validated_concurrency,
             ),
         )
         builder.add_edge(TOOLS_NODE, MODEL_NODE)

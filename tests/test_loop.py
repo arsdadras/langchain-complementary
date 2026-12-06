@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
+import time
 from typing import Any
 
 import pytest
@@ -16,6 +19,7 @@ from langcomp import (
     ConfigurationError,
     FakeModel,
     ToolGuardMiddleware,
+    TraceCollector,
     checkpointer,
     create_agent,
     wrap_model_call,
@@ -264,3 +268,183 @@ async def test_async_only_tool_and_async_loop_execution() -> None:
 def test_create_agent_rejects_model_kwargs_with_prebuilt_model() -> None:
     with pytest.raises(ConfigurationError, match="model_kwargs"):
         create_agent(FakeModel(script=["ok"]), temperature=0.5)
+
+
+async def test_async_tool_calls_execute_concurrently_via_taskgroup_and_preserve_order() -> None:
+    @tool
+    async def sleep_echo(label: str, delay: float) -> str:
+        """Sleep for ``delay`` seconds and echo ``label``."""
+        await asyncio.sleep(delay)
+        return f"done:{label}"
+
+    model = FakeModel(
+        script=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "sleep_echo", "args": {"label": "first", "delay": 0.08}, "id": "c1"},
+                    {"name": "sleep_echo", "args": {"label": "second", "delay": 0.05}, "id": "c2"},
+                    {"name": "sleep_echo", "args": {"label": "third", "delay": 0.05}, "id": "c3"},
+                ],
+            ),
+            AIMessage(content="All done."),
+        ]
+    )
+    ag = create_agent(model=model, tools=[sleep_echo])
+
+    start = time.monotonic()
+    result = await ag.ainvoke("run concurrently")
+    elapsed = time.monotonic() - start
+
+    assert elapsed < 0.15
+    tool_msgs = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+    assert [(m.tool_call_id, m.content) for m in tool_msgs] == [
+        ("c1", "done:first"),
+        ("c2", "done:second"),
+        ("c3", "done:third"),
+    ]
+    assert result["messages"][-1].content == "All done."
+
+
+async def test_async_max_tool_concurrency_caps_inflight_tasks_and_isolates_errors() -> None:
+    inflight = 0
+    peak = 0
+
+    @tool
+    async def tracked_work(idx: int) -> str:
+        """Track concurrent inflight calls and fail for idx == 2."""
+        nonlocal inflight, peak
+        inflight += 1
+        peak = max(peak, inflight)
+        try:
+            await asyncio.sleep(0.03)
+            if idx == 2:
+                raise RuntimeError("boom-2")
+            return f"ok-{idx}"
+        finally:
+            inflight -= 1
+
+    model = FakeModel(
+        script=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "tracked_work", "args": {"idx": 1}, "id": "c1"},
+                    {"name": "tracked_work", "args": {"idx": 2}, "id": "c2"},
+                    {"name": "tracked_work", "args": {"idx": 3}, "id": "c3"},
+                    {"name": "tracked_work", "args": {"idx": 4}, "id": "c4"},
+                ],
+            ),
+            AIMessage(content="Finished with partial error."),
+        ]
+    )
+    ag = create_agent(model=model, tools=[tracked_work], max_tool_concurrency=2)
+    result = await ag.ainvoke("run capped")
+
+    assert peak == 2
+    tool_msgs = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+    assert [m.status for m in tool_msgs] == ["success", "error", "success", "success"]
+    assert "boom-2" in str(tool_msgs[1].content)
+
+
+async def test_async_parallel_tools_unwrap_interrupt_and_approval_rejected() -> None:
+    @tool
+    async def ask_human(item: str) -> str:
+        """Pause for human confirmation."""
+        decision = interrupt({"item": item})
+        return f"{item}:{decision}"
+
+    @tool
+    async def fast_ok() -> str:
+        """Fast async tool."""
+        await asyncio.sleep(0.01)
+        return "fast-done"
+
+    model = FakeModel(
+        script=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "ask_human", "args": {"item": "deploy"}, "id": "c1"},
+                    {"name": "fast_ok", "args": {}, "id": "c2"},
+                ],
+            ),
+            AIMessage(content="Confirmed."),
+        ]
+    )
+    with pytest.warns(UserWarning, match="in-memory checkpointer"):
+        saver = checkpointer("memory")
+
+    ag = create_agent(model=model, tools=[ask_human, fast_ok], checkpointer=saver)
+    cfg = {"configurable": {"thread_id": "async-hitl-parallel"}}
+
+    paused = await ag.ainvoke("go", config=cfg)
+    assert "__interrupt__" in paused
+
+    resumed = await ag.ainvoke(Command(resume="yes"), config=cfg)
+    assert resumed["messages"][-1].content == "Confirmed."
+
+    @tool
+    async def sibling_ok() -> str:
+        """Sibling async tool."""
+        await asyncio.sleep(0.01)
+        return "sibling-done"
+
+    gated = ApprovalGate(approval_func=lambda _n, _p: False).wrap_tool(fast_ok)
+    model2 = FakeModel(
+        script=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "fast_ok", "args": {}, "id": "c1"},
+                    {"name": "sibling_ok", "args": {}, "id": "c2"},
+                ],
+            ),
+            AIMessage(content="never reached"),
+        ]
+    )
+    ag2 = create_agent(model=model2, tools=[gated, sibling_ok])
+    with pytest.raises(ApprovalRejectedError):
+        await ag2.ainvoke("do gated parallel")
+
+
+def test_sync_tool_concurrency_opt_in_callbacks_and_validation() -> None:
+    barrier = threading.Barrier(2, timeout=1.0)
+
+    @tool
+    def sync_pair(x: int) -> str:
+        """Wait for a sibling call in the thread pool and return x * 10."""
+        barrier.wait()
+        return str(x * 10)
+
+    model = FakeModel(
+        script=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "sync_pair", "args": {"x": 1}, "id": "c1"},
+                    {"name": "sync_pair", "args": {"x": 2}, "id": "c2"},
+                ],
+            ),
+            AIMessage(content="Synced."),
+        ]
+    )
+    ag = (
+        AgentBuilder("SyncParallel")
+        .with_model(model)
+        .with_tools([sync_pair])
+        .with_tool_concurrency(2)
+        .compile()
+    )
+    collector = TraceCollector(out_dir=None)
+    result = ag.invoke("pair", config={"callbacks": [collector]})
+
+    tool_msgs = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+    assert [(m.tool_call_id, m.content) for m in tool_msgs] == [("c1", "10"), ("c2", "20")]
+    assert len(collector.events) == 2
+
+    with pytest.raises(ConfigurationError):
+        create_agent(FakeModel(script=["ok"]), max_tool_concurrency=0)
+
+    with pytest.raises(ConfigurationError):
+        AgentBuilder("Bad").with_tool_concurrency(True)

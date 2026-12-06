@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, ToolCall, ToolMessage
 from langchain_core.runnables import Runnable, RunnableConfig, RunnableLambda
 from langchain_core.tools import BaseTool
+from langgraph.errors import GraphBubbleUp
 from langgraph.graph.message import add_messages
 from langgraph.types import Command
 
-from langcomp.errors import ConfigurationError, UnknownToolError
+from langcomp.errors import ApprovalRejectedError, ConfigurationError, UnknownToolError
 from langcomp.middleware.base import AgentMiddleware
 from langcomp.middleware.types import (
     AsyncModelHandler,
@@ -226,23 +230,75 @@ def _route_model_completion(
     return Command(update=output_state, goto=terminal_target)
 
 
+def validate_tool_concurrency(value: int | None) -> int | None:
+    """Validate ``max_tool_concurrency`` (``None`` for default, or positive ``int >= 1``)."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ConfigurationError(
+            f"max_tool_concurrency must be None or an integer >= 1, got {value!r}."
+        )
+    return value
+
+
+def _flatten_exception_leaves(eg: BaseExceptionGroup[BaseException]) -> list[BaseException]:
+    leaves: list[BaseException] = []
+    for exc in eg.exceptions:
+        if isinstance(exc, BaseExceptionGroup):
+            leaves.extend(_flatten_exception_leaves(exc))
+        else:
+            leaves.append(exc)
+    return leaves
+
+
 def make_tool_node(
     tools: Sequence[BaseTool],
     wrapped_handler: ToolHandler,
     wrapped_async_handler: AsyncToolHandler | None = None,
     *,
     reducers: ReducerMap | None = None,
+    max_concurrency: int | None = None,
 ) -> Runnable[Any, Any]:
     """Construct the sync + async tool-execution node runnable for ``StateGraph``."""
+    validated_concurrency = validate_tool_concurrency(max_concurrency)
     tool_by_name = {t.name: t for t in tools}
 
     def tool_node(state: Any, config: RunnableConfig | None = None) -> dict[str, Any]:
         last_message = _get_last_ai_message(state)
+        calls = last_message.tool_calls
         messages: list[ToolMessage] = []
         updates: dict[str, Any] = {}
-        for call in last_message.tool_calls:
-            resp = run_one_tool_call(tool_by_name, call, wrapped_handler, state, config=config)
-            _collect_tool_response(resp, messages, updates, reducers)
+        if len(calls) <= 1 or validated_concurrency is None or validated_concurrency == 1:
+            for call in calls:
+                resp = run_one_tool_call(
+                    tool_by_name, call, wrapped_handler, state, config=config
+                )
+                _collect_tool_response(resp, messages, updates, reducers)
+        else:
+            pool = ThreadPoolExecutor(max_workers=min(validated_concurrency, len(calls)))
+            try:
+                futures = [
+                    pool.submit(
+                        contextvars.copy_context().run,
+                        run_one_tool_call,
+                        tool_by_name,
+                        call,
+                        wrapped_handler,
+                        state,
+                        config,
+                    )
+                    for call in calls
+                ]
+                responses = [fut.result() for fut in futures]
+            except BaseException:
+                pool.shutdown(wait=True, cancel_futures=True)
+                raise
+            else:
+                pool.shutdown(wait=True)
+
+            for resp in responses:
+                _collect_tool_response(resp, messages, updates, reducers)
+
         _merge_update(updates, {"messages": messages}, reducers=reducers)
         return updates
 
@@ -250,13 +306,52 @@ def make_tool_node(
         if wrapped_async_handler is None:
             return tool_node(state, config=config)
         last_message = _get_last_ai_message(state)
+        calls = last_message.tool_calls
         messages: list[ToolMessage] = []
         updates: dict[str, Any] = {}
-        for call in last_message.tool_calls:
-            resp = await arun_one_tool_call(
-                tool_by_name, call, wrapped_async_handler, state, config=config
+        if len(calls) <= 1 or validated_concurrency == 1:
+            for call in calls:
+                resp = await arun_one_tool_call(
+                    tool_by_name, call, wrapped_async_handler, state, config=config
+                )
+                _collect_tool_response(resp, messages, updates, reducers)
+        else:
+            assert wrapped_async_handler is not None
+            sem = (
+                asyncio.Semaphore(validated_concurrency)
+                if validated_concurrency is not None
+                else None
             )
-            _collect_tool_response(resp, messages, updates, reducers)
+
+            async def _run_bounded(call: ToolCall) -> ToolCallResponse:
+                if sem is None:
+                    return await arun_one_tool_call(
+                        tool_by_name, call, wrapped_async_handler, state, config=config
+                    )
+                async with sem:
+                    return await arun_one_tool_call(
+                        tool_by_name, call, wrapped_async_handler, state, config=config
+                    )
+
+            try:
+                async with asyncio.TaskGroup() as tg:
+                    tasks = [tg.create_task(_run_bounded(call)) for call in calls]
+            except BaseExceptionGroup as eg:
+                leaves = _flatten_exception_leaves(eg)
+                for exc in leaves:
+                    if isinstance(exc, GraphBubbleUp):
+                        raise exc from None
+                for exc in leaves:
+                    if isinstance(exc, ApprovalRejectedError):
+                        raise exc from None
+                if len(leaves) == 1:
+                    raise leaves[0] from None
+                raise
+
+            responses = [t.result() for t in tasks]
+            for resp in responses:
+                _collect_tool_response(resp, messages, updates, reducers)
+
         _merge_update(updates, {"messages": messages}, reducers=reducers)
         return updates
 
