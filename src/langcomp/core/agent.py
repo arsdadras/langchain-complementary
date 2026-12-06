@@ -6,13 +6,15 @@ Provides Agent, AgentBuilder, create_agent, @agent, and @node (with sync/async i
 from __future__ import annotations
 
 import inspect
+import operator
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Self, overload
 
 from langchain_core.language_models import BaseChatModel, BaseLanguageModel
 from langchain_core.messages import BaseMessage
+from langchain_core.runnables import RunnableConfig, RunnableLambda
 from langchain_core.tools import BaseTool
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
@@ -21,9 +23,16 @@ from pydantic import BaseModel
 
 from langcomp.core.loop import create_agent_graph
 from langcomp.core.nodes import validate_tool_concurrency
-from langcomp.core.state import SmartState, State
+from langcomp.core.state import (
+    SmartState,
+    State,
+    extract_schema_reducers,
+    merge_dicts,
+    merge_state_schemas,
+)
 from langcomp.errors import ConfigurationError
 from langcomp.middleware.base import AgentMiddleware
+from langcomp.middleware.compose import normalize_middleware
 
 NodeFn = Callable[[Any], Any]
 
@@ -142,6 +151,69 @@ def _node_runner(n: Node) -> NodeFn:
 
     sync_runner.__name__ = n.name
     return sync_runner
+
+
+def _diff_subgraph_output(
+    inp: Mapping[str, Any],
+    out: Mapping[str, Any],
+    reducers: Mapping[str, Callable[[Any, Any], Any]],
+    *,
+    messages_key: str = "messages",
+) -> dict[str, Any]:
+    """Compute minimal state delta from a subgraph execution without re-applying parent reducers."""
+    delta: dict[str, Any] = {}
+    for key, value in out.items():
+        if key not in inp:
+            delta[key] = value
+            continue
+        prev = inp[key]
+        if key == messages_key:
+            if value != prev:
+                delta[key] = value
+            continue
+        reducer = reducers.get(key)
+        if (
+            reducer is operator.add
+            and isinstance(prev, list)
+            and isinstance(value, list)
+            and len(value) >= len(prev)
+            and value[: len(prev)] == prev
+        ):
+            added = value[len(prev) :]
+            if added:
+                delta[key] = added
+            continue
+        if (
+            reducer is merge_dicts
+            and isinstance(prev, dict)
+            and isinstance(value, dict)
+        ):
+            added_dict = {
+                dk: dv for dk, dv in value.items() if dk not in prev or prev[dk] != dv
+            }
+            if added_dict:
+                delta[key] = added_dict
+            continue
+        if value != prev:
+            delta[key] = value
+    return delta
+
+
+def _wrap_subgraph_node(
+    sub_graph: Any,
+    reducers: Mapping[str, Callable[[Any, Any], Any]],
+) -> RunnableLambda[Any, Any]:
+    """Wrap a model subgraph so LangGraph preserves xray/interrupts without duplicating reducers."""
+
+    def _run_sync(state: Mapping[str, Any], config: RunnableConfig) -> dict[str, Any]:
+        out = sub_graph.invoke(state, config=config)
+        return _diff_subgraph_output(state, out, reducers)
+
+    async def _run_async(state: Mapping[str, Any], config: RunnableConfig) -> dict[str, Any]:
+        out = await sub_graph.ainvoke(state, config=config)
+        return _diff_subgraph_output(state, out, reducers)
+
+    return RunnableLambda(_run_sync, afunc=_run_async)
 
 
 class Agent:
@@ -340,17 +412,57 @@ class AgentBuilder:
         self._state_fields: dict[str, Any] = {}
         self._state_model: type[State] | None = None
         self._custom_nodes: dict[str, Node | NodeFn] = {}
+        self._agent_nodes: dict[str, dict[str, Any]] = {}
+        self._node_order: list[str] = []
         self._edges: list[tuple[str, str]] = []
+        self._conditional_edges: list[
+            tuple[str, Callable[..., Any], dict[Hashable, str] | list[str] | None]
+        ] = []
+        self._model_node_name: str = "agent"
         self._checkpointer: BaseCheckpointSaver[Any] | None = None
+
+    def _ensure_node_name_available(
+        self,
+        node_name: str,
+        *,
+        allow_existing_model: bool = False,
+    ) -> None:
+        in_custom = node_name in self._custom_nodes
+        in_agent_nodes = node_name in self._agent_nodes
+        in_model_node = (
+            not allow_existing_model
+            and self._model is not None
+            and node_name == self._model_node_name
+        )
+        if in_custom or in_agent_nodes or in_model_node:
+            raise ValueError(
+                f"A node named {node_name!r} was already added to AgentBuilder {self.name!r}; "
+                f"node names must be unique."
+            )
 
     def with_model(
         self,
         model: BaseChatModel | BaseLanguageModel[Any] | str,
+        *,
+        node_name: str = "agent",
         **model_kwargs: Any,
     ) -> Self:
         """Set the chat model instance or ``"provider:model"`` spec string."""
+        stripped = node_name.strip() if isinstance(node_name, str) else ""
+        if not stripped:
+            raise ValueError("with_model() requires a non-empty 'node_name'.")
+        self._ensure_node_name_available(stripped, allow_existing_model=True)
+        if (
+            self._model is not None
+            and self._model_node_name != stripped
+            and self._model_node_name in self._node_order
+        ):
+            self._node_order.remove(self._model_node_name)
         self._model = model
         self._model_kwargs = dict(model_kwargs)
+        self._model_node_name = stripped
+        if stripped not in self._node_order:
+            self._node_order.append(stripped)
         return self
 
     def with_model_kwargs(self, **kwargs: Any) -> Self:
@@ -431,12 +543,37 @@ class AgentBuilder:
             node_name = name_or_node
             node_obj = func
 
-        if node_name in self._custom_nodes:
-            raise ValueError(
-                f"A node named {node_name!r} was already added to AgentBuilder {self.name!r}; "
-                f"node names must be unique."
-            )
+        self._ensure_node_name_available(node_name)
         self._custom_nodes[node_name] = node_obj
+        self._node_order.append(node_name)
+        return self
+
+    def add_agent_node(
+        self,
+        name: str,
+        *,
+        model: BaseChatModel | BaseLanguageModel[Any] | str,
+        tools: Sequence[BaseTool | Callable[..., Any]] | None = None,
+        system_prompt: str | None = None,
+        middleware: Sequence[AgentMiddleware] | None = None,
+        max_tool_concurrency: int | None = None,
+        **model_kwargs: Any,
+    ) -> Self:
+        """Register a named model-backed agent subgraph node."""
+        cleaned = name.strip() if isinstance(name, str) else ""
+        if not cleaned:
+            raise ValueError("add_agent_node() requires a non-empty 'name'.")
+        self._ensure_node_name_available(cleaned)
+        validated_concurrency = validate_tool_concurrency(max_tool_concurrency)
+        self._node_order.append(cleaned)
+        self._agent_nodes[cleaned] = {
+            "model": model,
+            "tools": tools,
+            "system_prompt": system_prompt,
+            "middleware": middleware,
+            "max_tool_concurrency": validated_concurrency,
+            "model_kwargs": dict(model_kwargs),
+        }
         return self
 
     def add_edge(
@@ -449,13 +586,38 @@ class AgentBuilder:
         self._edges.append((start_name, end_name))
         return self
 
+    def add_conditional_edges(
+        self,
+        source: str | Node,
+        path: Callable[..., Any],
+        path_map: Mapping[Any, str | Node] | Sequence[str | Node] | None = None,
+    ) -> Self:
+        """Register conditional routing edges from ``source`` via ``path``."""
+        source_name = source.name if isinstance(source, Node) else source
+        normalized_map: dict[Hashable, str] | list[str] | None
+        if isinstance(path_map, Mapping):
+            normalized_map = {
+                k: (v.name if isinstance(v, Node) else v) for k, v in path_map.items()
+            }
+        elif isinstance(path_map, Sequence) and not isinstance(path_map, (str, bytes)):
+            normalized_map = [v.name if isinstance(v, Node) else v for v in path_map]
+        else:
+            normalized_map = None
+        self._conditional_edges.append((source_name, path, normalized_map))
+        return self
+
     def _build_state_schema(self) -> Any:
         if self._state_model is not None:
             return self._state_model.to_typed_dict(include_internal=True)
         return SmartState.create_schema(extra_fields=self._state_fields)
 
     def _validate_edges(self) -> None:
-        valid_endpoints = set(self._custom_nodes.keys()) | {START, END}
+        registered = (
+            set(self._custom_nodes)
+            | set(self._agent_nodes)
+            | ({self._model_node_name} if self._model is not None else set())
+        )
+        valid_endpoints = registered | {START, END}
         for start, end in self._edges:
             if start not in valid_endpoints:
                 raise ValueError(
@@ -465,6 +627,24 @@ class AgentBuilder:
                 raise ValueError(
                     f"Edge target {end!r} is not a registered node in {self.name!r}."
                 )
+        valid_sources = registered | {START}
+        for source, _, path_map in self._conditional_edges:
+            if source not in valid_sources:
+                raise ValueError(
+                    f"Conditional edge source {source!r} is not a registered node in {self.name!r}."
+                )
+            if isinstance(path_map, dict):
+                for target in path_map.values():
+                    if target not in valid_endpoints:
+                        raise ValueError(
+                            f"Conditional edge target {target!r} is not a registered node in {self.name!r}."
+                        )
+            elif isinstance(path_map, list):
+                for target in path_map:
+                    if target not in valid_endpoints:
+                        raise ValueError(
+                            f"Conditional edge target {target!r} is not a registered node in {self.name!r}."
+                        )
 
     def _compile_model_agent(self, base_schema: Any) -> tuple[Any, type[Any]]:
         explicit_schema = base_schema if self._state_model is not None else None
@@ -480,58 +660,119 @@ class AgentBuilder:
             **self._model_kwargs,
         )
 
+    def _collect_middleware_schemas(self) -> list[type[Any]]:
+        mw_schemas: list[type[Any]] = []
+        if self._model is not None:
+            for item in self._middleware:
+                mw = normalize_middleware(item)
+                if mw.state_schema is not None:
+                    mw_schemas.append(mw.state_schema)
+        for spec in self._agent_nodes.values():
+            for item in spec["middleware"] or ():
+                mw = normalize_middleware(item)
+                if mw.state_schema is not None:
+                    mw_schemas.append(mw.state_schema)
+        return mw_schemas
+
     def compile(self) -> Agent:
         """Compile builder configuration into a ready-to-run :class:`Agent`."""
-        state_schema = self._build_state_schema()
-
-        if self._custom_nodes:
-            if (
-                self._model is not None
-                or self._tools
-                or self._middleware
-                or self._system_prompt is not None
-                or self._model_kwargs
-                or self._max_tool_concurrency is not None
-            ):
-                raise ValueError(
-                    f"AgentBuilder {self.name!r} cannot combine custom nodes with "
-                    f"with_model()/with_tools()/with_tool_concurrency()/with_middleware()/"
-                    f"with_system_prompt(); use either custom graph nodes or a model-backed agent."
-                )
-            self._validate_edges()
-            builder: StateGraph[Any, Any, Any, Any] = StateGraph(state_schema)
-            for node_name, node_obj in self._custom_nodes.items():
-                runner: Any = _node_runner(node_obj) if isinstance(node_obj, Node) else node_obj
-                builder.add_node(node_name, runner)
-
-            if not self._edges:
-                node_names = list(self._custom_nodes.keys())
-                builder.add_edge(START, node_names[0])
-                for i in range(len(node_names) - 1):
-                    builder.add_edge(node_names[i], node_names[i + 1])
-                builder.add_edge(node_names[-1], END)
-            else:
-                for start, end in self._edges:
-                    builder.add_edge(start, end)
-
-            compiled = builder.compile(checkpointer=self._checkpointer)
-            return Agent(
-                name=self.name,
-                compiled_graph=compiled,
-                state_schema=state_schema,
-                state_model=self._state_model,
+        if self._model is None and (
+            self._tools
+            or self._middleware
+            or self._system_prompt is not None
+            or self._model_kwargs
+            or self._max_tool_concurrency is not None
+        ):
+            raise ValueError(
+                f"AgentBuilder {self.name!r} requires with_model() when "
+                f"tools/middleware/system_prompt/model_kwargs/max_tool_concurrency are configured."
             )
+
+        if (
+            not self._custom_nodes
+            and not self._agent_nodes
+            and not self._edges
+            and not self._conditional_edges
+        ):
+            if self._model is not None:
+                state_schema = self._build_state_schema()
+                compiled, resolved_schema = self._compile_model_agent(state_schema)
+                return Agent(
+                    name=self.name,
+                    compiled_graph=compiled,
+                    state_schema=resolved_schema,
+                    state_model=self._state_model,
+                )
+            raise ValueError(
+                "AgentBuilder requires either a model, custom nodes, or agent nodes to compile."
+            )
+
+        mw_schemas = self._collect_middleware_schemas()
+        has_model_nodes = (self._model is not None) or bool(self._agent_nodes)
+        if self._state_model is not None:
+            base_td = self._state_model.to_typed_dict(include_internal=True)
+            resolved_schema = merge_state_schemas(
+                base_td, mw_schemas, ensure_messages=has_model_nodes
+            )
+        else:
+            resolved_schema = SmartState.create_schema(
+                extra_fields=self._state_fields, schemas=mw_schemas
+            )
+
+        self._validate_edges()
+        reducers = extract_schema_reducers(resolved_schema)
+        builder: StateGraph[Any, Any, Any, Any] = StateGraph(resolved_schema)
+
+        for node_name, node_obj in self._custom_nodes.items():
+            runner: Any = _node_runner(node_obj) if isinstance(node_obj, Node) else node_obj
+            builder.add_node(node_name, runner)
 
         if self._model is not None:
-            compiled, resolved_schema = self._compile_model_agent(state_schema)
-            return Agent(
-                name=self.name,
-                compiled_graph=compiled,
+            sub_graph, _ = create_agent_graph(
+                model=self._model,
+                tools=self._tools,
+                system_prompt=self._system_prompt,
+                middleware=self._middleware,
                 state_schema=resolved_schema,
-                state_model=self._state_model,
+                checkpointer=None,
+                max_tool_concurrency=self._max_tool_concurrency,
+                **self._model_kwargs,
+            )
+            builder.add_node(
+                self._model_node_name, _wrap_subgraph_node(sub_graph, reducers)
             )
 
-        raise ValueError("AgentBuilder requires either a model or custom nodes to compile.")
+        for node_name, spec in self._agent_nodes.items():
+            sub_graph, _ = create_agent_graph(
+                model=spec["model"],
+                tools=spec["tools"],
+                system_prompt=spec["system_prompt"],
+                middleware=spec["middleware"],
+                state_schema=resolved_schema,
+                checkpointer=None,
+                max_tool_concurrency=spec["max_tool_concurrency"],
+                **spec["model_kwargs"],
+            )
+            builder.add_node(node_name, _wrap_subgraph_node(sub_graph, reducers))
+
+        if not self._edges and not self._conditional_edges:
+            builder.add_edge(START, self._node_order[0])
+            for i in range(len(self._node_order) - 1):
+                builder.add_edge(self._node_order[i], self._node_order[i + 1])
+            builder.add_edge(self._node_order[-1], END)
+        else:
+            for start, end in self._edges:
+                builder.add_edge(start, end)
+            for src, path, path_map in self._conditional_edges:
+                builder.add_conditional_edges(src, path, path_map)
+
+        compiled = builder.compile(checkpointer=self._checkpointer)
+        return Agent(
+            name=self.name,
+            compiled_graph=compiled,
+            state_schema=resolved_schema,
+            state_model=self._state_model,
+        )
 
 
 def create_agent(

@@ -2,23 +2,27 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any, TypedDict
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.tools import BaseTool, tool
 from langgraph.graph import END, START
 from langgraph.types import Command, interrupt
 
 from langcomp import (
     Agent,
     AgentBuilder,
+    AgentMiddleware,
     ConfigurationError,
     FakeModel,
+    GraphVisualizer,
     State,
     agent,
     checkpointer,
     node,
 )
+from langcomp.middleware.types import ModelRequest, ModelResponse
 
 
 def test_node_decorator_custom_name_and_invoke_for_test() -> None:
@@ -285,7 +289,7 @@ def test_agent_decorator_supports_node_and_model_modes() -> None:
 
 
 def test_agent_builder_validation_errors() -> None:
-    with pytest.raises(ValueError, match="either a model or custom nodes"):
+    with pytest.raises(ValueError, match="requires either a model"):
         AgentBuilder("Empty").compile()
 
     with pytest.raises(ValueError, match="requires a callable"):
@@ -295,6 +299,43 @@ def test_agent_builder_validation_errors() -> None:
     with pytest.raises(ValueError, match="already"):
         dup.add_node("step", lambda s: s)
 
+    with pytest.raises(ValueError, match="non-empty"):
+        AgentBuilder("EmptyModelNodeName").with_model(FakeModel(script=["x"]), node_name="   ")
+
+    with pytest.raises(ValueError, match="non-empty"):
+        AgentBuilder("EmptyAgentNodeName").add_agent_node("   ", model=FakeModel(script=["x"]))
+
+    with pytest.raises(ValueError, match="already|unique|collision|exists"):
+        AgentBuilder("DupModelVsCustom").add_node("agent", lambda s: s).with_model(
+            FakeModel(script=["x"])
+        )
+
+    with pytest.raises(ValueError, match="already|unique"):
+        AgentBuilder("DupCustomVsModel").with_model(FakeModel(script=["x"])).add_node(
+            "agent", lambda s: s
+        )
+
+    with pytest.raises(ValueError, match="already|unique"):
+        (
+            AgentBuilder("DupAgentNodes")
+            .add_agent_node("worker", model=FakeModel(script=["x"]))
+            .add_agent_node("worker", model=FakeModel(script=["y"]))
+        )
+
+    with pytest.raises(ValueError, match="already|unique"):
+        (
+            AgentBuilder("DupAgentVsCustom")
+            .add_node("worker", lambda s: s)
+            .add_agent_node("worker", model=FakeModel(script=["x"]))
+        )
+
+    with pytest.raises(ValueError, match="already|unique"):
+        (
+            AgentBuilder("DupAgentVsModel")
+            .with_model(FakeModel(script=["x"]), node_name="worker")
+            .add_agent_node("worker", model=FakeModel(script=["y"]))
+        )
+
     bad_target = AgentBuilder("BadTarget").add_node("a", lambda s: s).add_edge("a", "nonexistent")
     with pytest.raises(ValueError, match="not a registered node"):
         bad_target.compile()
@@ -303,10 +344,31 @@ def test_agent_builder_validation_errors() -> None:
     with pytest.raises(ValueError, match="Edge source"):
         bad_source.compile()
 
-    with pytest.raises(ValueError, match="cannot combine custom nodes"):
-        AgentBuilder("Hybrid").add_node("a", lambda s: s).with_model(FakeModel(script=["x"])).compile()
+    bad_cond_source = (
+        AgentBuilder("BadCondSource")
+        .add_node("a", lambda s: s)
+        .add_conditional_edges("ghost", lambda s: "a", {"a": "a"})
+    )
+    with pytest.raises(ValueError, match="Conditional edge source"):
+        bad_cond_source.compile()
 
-    with pytest.raises(ValueError, match="cannot combine custom nodes"):
+    bad_cond_dict_target = (
+        AgentBuilder("BadCondDictTarget")
+        .add_node("a", lambda s: s)
+        .add_conditional_edges("a", lambda s: "x", {"x": "missing"})
+    )
+    with pytest.raises(ValueError, match="Conditional edge target"):
+        bad_cond_dict_target.compile()
+
+    bad_cond_list_target = (
+        AgentBuilder("BadCondListTarget")
+        .add_node("a", lambda s: s)
+        .add_conditional_edges("a", lambda s: "a", ["a", "missing"])
+    )
+    with pytest.raises(ValueError, match="Conditional edge target"):
+        bad_cond_list_target.compile()
+
+    with pytest.raises(ValueError, match="requires with_model\\(\\)"):
         AgentBuilder("HybridPrompt").add_node("a", lambda s: s).with_system_prompt("hi").compile()
 
     class CustomState(State):
@@ -323,7 +385,7 @@ def test_agent_builder_validation_errors() -> None:
 
 
 def test_agent_builder_HybridConc_rejects_tool_concurrency() -> None:
-    with pytest.raises(ValueError, match="cannot combine custom nodes"):
+    with pytest.raises(ValueError, match="requires with_model\\(\\)"):
         AgentBuilder("HybridConc").add_node("a", lambda s: s).with_tool_concurrency(2).compile()
 
 
@@ -333,3 +395,250 @@ def test_agent_decorator_BadConc_requires_model() -> None:
         @agent(name="BadConc", max_tool_concurrency=2)
         def _bad_conc(state: dict[str, Any]) -> dict[str, Any]:
             return state
+
+
+async def test_agent_builder_hybrid_linear_sync_and_async(add_tool: BaseTool) -> None:
+    class HybridState(State):
+        topic: str = ""
+        steps: list[str] = []
+
+    class MwSchema(TypedDict, total=False):
+        mw_runs: Annotated[int, lambda a, b: (a or 0) + (b or 0)]
+
+    class HybridAuditMiddleware(AgentMiddleware):
+        state_schema = MwSchema
+
+        def before_agent(self, state: dict[str, Any]) -> dict[str, Any] | None:
+            del state
+            return {"mw_runs": 1}
+
+        def wrap_model_call(self, request: ModelRequest, handler: Any) -> ModelResponse:
+            return handler(request)
+
+        async def awrap_model_call(self, request: ModelRequest, handler: Any) -> ModelResponse:
+            return await handler(request)
+
+    @node
+    def preprocess(state: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "steps": ["preprocess"],
+            "messages": [HumanMessage(content=f"Compute for {state['topic']}")],
+        }
+
+    @node
+    def postprocess(state: dict[str, Any]) -> dict[str, Any]:
+        del state
+        return {"steps": ["postprocess"]}
+
+    fake = FakeModel(
+        script=[
+            AIMessage("", tool_calls=[{"name": "add", "args": {"a": 2, "b": 3}, "id": "c_sync"}]),
+            AIMessage("sum=5"),
+            AIMessage("", tool_calls=[{"name": "add", "args": {"a": 4, "b": 6}, "id": "c_async"}]),
+            AIMessage("sum=10"),
+        ]
+    )
+
+    ag = (
+        AgentBuilder("HybridLinear")
+        .with_state_schema(HybridState)
+        .add_node(preprocess)
+        .with_model(fake)
+        .with_tools([add_tool])
+        .with_middleware([HybridAuditMiddleware()])
+        .with_system_prompt("Be terse.")
+        .add_node(postprocess)
+        .compile()
+    )
+
+    sync_res = ag.invoke({"topic": "sync_math"})
+    assert sync_res["topic"] == "sync_math"
+    assert sync_res["steps"] == ["preprocess", "postprocess"]
+    assert sync_res["mw_runs"] == 1
+    assert any(isinstance(m, ToolMessage) and m.content == "5" for m in sync_res["messages"])
+    assert sync_res["messages"][-1].content == "sum=5"
+
+    async_res = await ag.ainvoke({"topic": "async_math"})
+    assert async_res["topic"] == "async_math"
+    assert async_res["steps"] == ["preprocess", "postprocess"]
+    assert async_res["mw_runs"] == 1
+    assert any(isinstance(m, ToolMessage) and m.content == "10" for m in async_res["messages"])
+    assert async_res["messages"][-1].content == "sum=10"
+
+
+def test_agent_builder_hybrid_conditional_edges_and_multi_agent_nodes() -> None:
+    class RouterState(State):
+        mode: str = "fast"
+        trail: list[str] = []
+
+    @node
+    def classifier(state: dict[str, Any]) -> dict[str, Any]:
+        del state
+        return {"trail": ["classifier"]}
+
+    def route_mode(state: dict[str, Any]) -> str:
+        return "research" if state.get("mode") == "deep" else "fast"
+
+    @node
+    def fast_exit(state: dict[str, Any]) -> dict[str, Any]:
+        del state
+        return {"trail": ["fast_exit"], "messages": [AIMessage(content="fast-done")]}
+
+    researcher_model = FakeModel(script=[AIMessage(content="research-notes")])
+    writer_model = FakeModel(script=[AIMessage(content="final-report")])
+
+    ag = (
+        AgentBuilder("MultiAgentRouter")
+        .with_state_schema(RouterState)
+        .add_node(classifier)
+        .add_agent_node("researcher", model=researcher_model, system_prompt="Research.")
+        .add_agent_node("writer", model=writer_model, system_prompt="Write.")
+        .add_node(fast_exit)
+        .add_edge(START, classifier)
+        .add_conditional_edges(
+            classifier,
+            route_mode,
+            {"research": "researcher", "fast": fast_exit},
+        )
+        .add_edge("researcher", "writer")
+        .add_edge("writer", END)
+        .add_edge(fast_exit, END)
+        .compile()
+    )
+
+    deep_res = ag.invoke({"mode": "deep", "messages": [HumanMessage(content="Topic X")]})
+    assert deep_res["trail"] == ["classifier"]
+    assert deep_res["messages"][-1].content == "final-report"
+    assert researcher_model.call_count == 1
+    assert researcher_model.calls[0][0].content == "Research."
+    assert writer_model.call_count == 1
+    assert writer_model.calls[0][0].content == "Write."
+
+    fast_res = ag.invoke({"mode": "fast", "messages": [HumanMessage(content="Quick")]})
+    assert fast_res["trail"] == ["classifier", "fast_exit"]
+    assert fast_res["messages"][-1].content == "fast-done"
+    assert researcher_model.call_count == 1
+    assert writer_model.call_count == 1
+
+
+def test_agent_builder_hybrid_interrupt_resume_and_xray_mermaid() -> None:
+    prep_runs = 0
+
+    class HitlHybridState(State):
+        done_steps: list[str] = []
+
+    @node(idempotent=True)
+    def preprocess(state: dict[str, Any]) -> dict[str, Any]:
+        del state
+        nonlocal prep_runs
+        prep_runs += 1
+        return {"done_steps": ["preprocess"]}
+
+    @tool
+    def approve_action(action: str) -> str:
+        """Pause for human approval before running action."""
+        decision = interrupt({"action": action})
+        return f"tool:{decision}"
+
+    @node
+    def postprocess(state: dict[str, Any]) -> dict[str, Any]:
+        del state
+        return {"done_steps": ["postprocess"]}
+
+    fake = FakeModel(
+        script=[
+            AIMessage("", tool_calls=[{"name": "approve_action", "args": {"action": "deploy"}, "id": "c1"}]),
+            AIMessage("confirmed_done"),
+        ]
+    )
+
+    with pytest.warns(UserWarning, match="in-memory checkpointer"):
+        saver = checkpointer("memory")
+
+    ag = (
+        AgentBuilder("HybridHITL")
+        .with_state_schema(HitlHybridState)
+        .with_checkpointer(saver)
+        .add_node(preprocess)
+        .with_model(fake)
+        .with_tools([approve_action])
+        .add_node(postprocess)
+        .compile()
+    )
+
+    mermaid = GraphVisualizer.to_mermaid(ag, xray=True)
+    assert "preprocess" in mermaid
+    assert "agent" in mermaid
+    assert "postprocess" in mermaid
+    assert "model" in mermaid
+    assert "tools" in mermaid
+
+    cfg = {"configurable": {"thread_id": "hybrid-hitl-1"}}
+    paused = ag.invoke("deploy now", config=cfg)
+    assert "__interrupt__" in paused
+    assert prep_runs == 1
+
+    resumed = ag.invoke(Command(resume="approved"), config=cfg)
+    assert prep_runs == 1
+    assert resumed["done_steps"] == ["preprocess", "postprocess"]
+    assert any(
+        isinstance(m, ToolMessage) and m.content == "tool:approved" for m in resumed["messages"]
+    )
+    assert resumed["messages"][-1].content == "confirmed_done"
+
+
+def test_agent_builder_model_rename_agent_node_middleware_and_dict_delta() -> None:
+    class AgentNodeSchema(TypedDict, total=False):
+        node_tag: str
+
+    class AgentNodeMw(AgentMiddleware):
+        state_schema = AgentNodeSchema
+
+        def before_agent(self, state: dict[str, Any]) -> dict[str, Any] | None:
+            del state
+            return {"node_tag": "mw-tagged"}
+
+    class DictState(State):
+        tags: list[str] = []
+        meta: dict[str, str] = {}
+
+    @tool
+    def record_delta(tag: str) -> Command[str]:
+        """Append a tag and merge metadata from inside the subgraph."""
+        return Command(
+            update={"tags": [tag], "meta": {"from_tool": "yes"}},
+        )
+
+    m1 = FakeModel(script=[AIMessage("unused")])
+    m2 = FakeModel(
+        script=[
+            AIMessage("", tool_calls=[{"name": "record_delta", "args": {"tag": "sub"}, "id": "t1"}]),
+            AIMessage("main-ok"),
+        ]
+    )
+    sub_m = FakeModel(script=[AIMessage("worker-ok")])
+
+    def pick_next(state: dict[str, Any]) -> str:
+        del state
+        return "worker"
+
+    ag = (
+        AgentBuilder("SmartHybrid")
+        .with_state_schema(DictState)
+        .add_node("prep", lambda s: {"tags": ["prep"], "meta": {"from_prep": "1"}})
+        .with_model(m1, node_name="first_llm")
+        .with_model(m2, node_name="main_llm")
+        .with_tools([record_delta])
+        .add_agent_node("worker", model=sub_m, middleware=[AgentNodeMw()])
+        .add_edge(START, "prep")
+        .add_edge("prep", "main_llm")
+        .add_conditional_edges("main_llm", pick_next)
+        .add_edge("worker", END)
+        .compile()
+    )
+
+    res = ag.invoke("run")
+    assert res["tags"] == ["prep", "sub"]
+    assert res["meta"] == {"from_prep": "1", "from_tool": "yes"}
+    assert res["node_tag"] == "mw-tagged"
+    assert res["messages"][-1].content == "worker-ok"
