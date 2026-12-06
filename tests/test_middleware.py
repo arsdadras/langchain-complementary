@@ -13,35 +13,34 @@ from langgraph.graph.message import add_messages
 from langcomp import (
     AgentBuilder,
     AgentMiddleware,
-    ApprovalGate,
-    ApprovalGateMiddleware,
-    ApprovalRejectedError,
-    AutoSummarizer,
-    AutoSummarizerMiddleware,
-    ConfigurationError,
-    ContextBuffer,
-    ContextBufferMiddleware,
     FakeModel,
     JumpTo,
+    State,
+    create_agent,
+)
+from langcomp.core.nodes import AFTER_AGENT_NODE, BEFORE_AGENT_NODE
+from langcomp.errors import ApprovalRejectedError, ConfigurationError
+from langcomp.memory import AutoSummarizer, ContextBuffer
+from langcomp.middleware import (
+    ApprovalGateMiddleware,
+    AutoSummarizerMiddleware,
+    ContextBufferMiddleware,
     ModelHandler,
     ModelRequest,
     ModelResponse,
-    State,
     ToolCallRequest,
     ToolCallResponse,
-    ToolGuard,
     ToolGuardMiddleware,
     ToolHandler,
     after_agent,
     after_model,
     before_agent,
     before_model,
-    create_agent,
     dynamic_prompt,
     wrap_model_call,
     wrap_tool_call,
 )
-from langcomp.core.nodes import AFTER_AGENT_NODE, BEFORE_AGENT_NODE
+from langcomp.tools import ApprovalGate, ToolGuard
 
 
 @tool
@@ -690,7 +689,6 @@ def test_before_agent_and_after_agent_preserve_messages_and_reject_after_agent_j
 
 
 def test_builtin_middleware_rejects_conflicting_instance_and_kwargs() -> None:
-    from langcomp import AutoSummarizer, ContextBuffer, ToolGuard
     from langcomp.middleware.compose import normalize_middleware
 
     with pytest.raises(ConfigurationError, match="ContextBufferMiddleware"):

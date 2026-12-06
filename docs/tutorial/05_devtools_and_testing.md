@@ -17,7 +17,8 @@ In this chapter, you will test agents deterministically offline with `FakeModel`
 ```python
 from langchain_core.messages import AIMessage
 from langchain_core.tools import tool
-from langcomp import FakeModel, ScriptExhaustedError, create_agent
+from langcomp import FakeModel, create_agent
+from langcomp.errors import ScriptExhaustedError
 
 @tool
 def add(a: int, b: int) -> int:
@@ -69,13 +70,9 @@ except ScriptExhaustedError as exc:
 ```python
 import asyncio
 from pathlib import Path
-from langcomp import (
-    FakeModel,
-    SnapshotMismatchError,
-    arun_and_snapshot,
-    create_agent,
-    run_and_snapshot,
-)
+from langcomp import FakeModel, create_agent
+from langcomp.errors import SnapshotMismatchError
+from langcomp.testing import arun_and_snapshot, run_and_snapshot
 
 snap_file = Path(".langcomp/snapshots/greeting.json")
 
@@ -175,7 +172,8 @@ assert out == {"score": 17}
 
 ```python
 from langchain_core.messages import AIMessage
-from langcomp import AgentBuilder, GraphVisualizer
+from langcomp import AgentBuilder
+from langcomp.devtools import GraphVisualizer
 
 def step_one(state):
     return {"messages": [AIMessage(content="Step 1 complete")]}
@@ -208,7 +206,8 @@ print(GraphVisualizer.to_ascii(pipeline, xray=True))
 
 ```python
 import asyncio
-from langcomp import AgentBuilder, DryRunner
+from langcomp import AgentBuilder
+from langcomp.devtools import DryRunner
 
 def calculate_score(state):
     items = state.get("items", [])
@@ -251,13 +250,13 @@ import pytest
 from langchain_core.messages import AIMessage
 from langcomp import (
     AgentBuilder,
-    DryRunner,
     FakeModel,
     TraceCollector,
     create_agent,
     node,
-    run_and_snapshot,
 )
+from langcomp.devtools import DryRunner
+from langcomp.testing import run_and_snapshot
 
 @node
 def normalize_node(state):
@@ -300,11 +299,11 @@ def test_model_agent_with_snapshot_and_trace(tmp_path: Path):
 
 ## Tutorial Suite Wrap-Up
 
-You have completed the `langcomp` v0.2.0 tutorial suite. You can now:
+You have completed the `langcomp` v0.3.0 tutorial suite. You can now:
 
-- Define typed state with `State`/`Reduce` and `SmartState`, and build replay-safe graphs with `@node(idempotent=True)`, `AgentBuilder`, `create_agent`, and `@agent`.
-- Resolve models lazily with `"provider:model"` specs (`resolve_model`, `register_provider`) and compose sync/async onion middleware.
+- Define typed state with `State`/`Reduce` and `SmartState`, and build replay-safe graphs with `@node(idempotent=True)`, hybrid `AgentBuilder` (`add_agent_node`, `add_conditional_edges`), `create_agent`, and `@agent`.
+- Resolve models lazily with `"provider:model"` specs (`resolve_model`, `langcomp.models.register_provider`) and compose sync/async onion middleware (`langcomp.middleware`).
 - Persist threads safely with `checkpointer`, `managed_checkpointer`, and `async_checkpointer` using explicit `thread_id`s.
-- Orchestrate flat tool-isolated swarms with `SwarmPool`/`SubAgent` and nested DeepAgents hierarchies with `Team.compile()`.
-- Protect context windows with `ContextBuffer`/`AutoSummarizer` and their middleware adapters, and guard tools with fail-closed `ApprovalGate` + `ToolGuard` middleware.
-- Test and inspect everything offline with `FakeModel`, `run_and_snapshot`/`arun_and_snapshot`, `TraceCollector`/`summarize()`, `Node.invoke_for_test()`, `GraphVisualizer`, and `DryRunner`.
+- Orchestrate flat tool-isolated swarms with `SwarmPool`/`SubAgent` and nested hierarchies with `Team.compile(backend="langcomp" | "deepagents")`.
+- Protect context windows with `langcomp.memory` (`ContextBuffer`/`AutoSummarizer`) and their middleware adapters, and guard tools with fail-closed `langcomp.tools` (`ApprovalGate` + `ToolGuard`) and `langcomp.middleware`.
+- Test and inspect everything offline with `FakeModel`, `langcomp.testing` (`run_and_snapshot`/`arun_and_snapshot`), `TraceCollector`/`summarize()`, `Node.invoke_for_test()`, and `langcomp.devtools` (`GraphVisualizer`, `DryRunner`).

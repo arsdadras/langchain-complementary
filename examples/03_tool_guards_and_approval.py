@@ -10,7 +10,8 @@ from typing import Any
 
 from langchain_core.tools import tool
 
-from langcomp import ApprovalGate, ApprovalRejectedError, ToolGuard
+from langcomp.errors import ApprovalRejectedError
+from langcomp.tools import ApprovalGate, ToolGuard
 
 
 def main() -> None:

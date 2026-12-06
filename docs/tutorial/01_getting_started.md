@@ -20,7 +20,7 @@ Install optional extras for the specific integrations you use:
 | `google` | `pip install -e ".[google]"` | `langchain-google-genai` (`google_genai:*` provider) |
 | `sqlite` | `pip install -e ".[sqlite]"` | `langgraph-checkpoint-sqlite` (sync & async SQLite persistence) |
 | `postgres` | `pip install -e ".[postgres]"` | `langgraph-checkpoint-postgres` + `psycopg[binary]` |
-| `deepagents` | `pip install -e ".[deepagents]"` | `deepagents` for `Team.compile()` (Python 3.14+) |
+| `deepagents` | `pip install -e ".[deepagents]"` | `deepagents` for `Team.compile(backend="deepagents")` (Python 3.14+) |
 | `visualizer` | `pip install -e ".[visualizer]"` | `grandalf` for box-drawing ASCII diagrams in `GraphVisualizer` |
 | `all` | `pip install -e ".[all]"` | All optional runtime extras above |
 | `dev` | `pip install -e ".[dev]"` | `pytest`, `pytest-asyncio`, `pytest-cov`, `mypy`, `ruff` |
@@ -44,7 +44,8 @@ Override any field's inferred reducer with `Reduce(fn, default=...)` or `Reduce(
 from typing import Annotated, Any
 from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
-from langcomp import Reduce, State, overwrite
+from langcomp import Reduce, State
+from langcomp.core import overwrite
 
 class ResearchState(State):
     messages: Annotated[list[AnyMessage], add_messages] = []
@@ -123,7 +124,7 @@ print(result["messages"][-1].content)
 ```
 
 > [!TIP]
-> When you add custom nodes without calling `.add_edge(...)`, `AgentBuilder` wires them sequentially: `START -> node_1 -> node_2 -> ... -> END`. Note that `AgentBuilder` operates in **either** custom-node mode (`add_node`/`add_edge`) **or** model-backed mode (`with_model`/`with_tools`/`with_middleware`)—combining both on the same builder raises `ValueError`.
+> When you add custom nodes without calling `.add_edge(...)`, `AgentBuilder` wires them sequentially: `START -> node_1 -> node_2 -> ... -> END`. You can also build **hybrid** graphs that mix custom `@node` steps with model-backed agent subgraphs via `.add_agent_node("research", model=..., tools=...)` and route between them using `.add_edge(...)` and `.add_conditional_edges(source, path, path_map)`. Note that graph-level `.with_model(...)` cannot be combined with custom nodes on the same builder (`ValueError`)—use `.add_agent_node(...)` whenever you want model-backed steps inside a multi-node graph.
 
 ---
 
@@ -194,10 +195,11 @@ Built-in providers registered out of the box (`known_providers()`):
 - `"google_genai"` -> `langchain_google_genai.ChatGoogleGenerativeAI` (extra: `google`)
 - `"openrouter"` -> `langchain_openai.ChatOpenAI` pointed at `https://openrouter.ai/api/v1` using `OPENROUTER_API_KEY` with a default `max_tokens=4096` cap (extra: `openai`)
 
-Tiered model constants `DEFAULT_MODEL` (`"openrouter:nvidia/nemotron-3.5-lightning"`) and `CAPABLE_MODEL` (`"openrouter:openai/gpt-5.6-terra"`) are exported from `langcomp`. Calling `resolve_model()` with `None` resolves `DEFAULT_MODEL`.
+Tiered model constants `DEFAULT_MODEL` (`"openrouter:nvidia/nemotron-3.5-lightning"`) and `CAPABLE_MODEL` (`"openrouter:openai/gpt-5.6-terra"`) are exported from `langcomp.models`. Calling `resolve_model()` with `None` resolves `DEFAULT_MODEL`.
 
 ```python
-from langcomp import ProviderSpec, known_providers, register_provider, resolve_model
+from langcomp import resolve_model
+from langcomp.models import ProviderSpec, known_providers, register_provider
 
 print(known_providers())  # ('google_genai', 'openai', 'openrouter')
 
@@ -227,7 +229,8 @@ Both `create_agent(..., middleware=[...])` and `AgentBuilder.with_middleware([..
 - **Post hooks** (`after_model`, `after_agent`) run in **reverse** registration order.
 
 ```python
-from langcomp import FakeModel, create_agent, dynamic_prompt
+from langcomp import FakeModel, create_agent
+from langcomp.middleware import dynamic_prompt
 
 @dynamic_prompt
 def role_prompt(request):

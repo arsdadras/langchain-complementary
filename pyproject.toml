@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "langcomp"
-version = "0.2.1"
+version = "0.3.0"
 description = "A developer-friendly, high-level complementary framework for LangChain, LangGraph, and DeepAgents."
 readme = "README.md"
 authors = [

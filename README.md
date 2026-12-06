@@ -13,7 +13,7 @@ It eliminates common developer friction points across the LangChain/LangGraph ec
 ## Key Features
 
 1. **Declarative Agent Blueprint (`AgentBuilder`, `create_agent`, `@agent`, `@node`)**
-   - Fluent graph construction with automatic linear edge chaining, duplicate node checks, and edge validation.
+   - Fluent graph construction with automatic linear edge chaining, duplicate node checks, conditional routing (`add_conditional_edges`), and hybrid custom-node + model-backed agent subgraph composition (`add_agent_node`).
    - Hand-built `StateGraph` tool-calling loop with transient system prompts, parallel tool execution, and recoverable error `ToolMessage`s.
    - Sync/async invocation and streaming (`invoke`, `ainvoke`, `stream`, `astream`, `get_state`).
    - `@node(idempotent=True)` for at-most-once-per-thread execution across LangGraph `interrupt()` resumes, plus `Node.invoke_for_test()`.
@@ -23,31 +23,31 @@ It eliminates common developer friction points across the LangChain/LangGraph ec
    - `State(BaseModel)` automatically infers reducers (`list` -> `operator.add`, `dict` -> `merge_dicts`, scalars -> `overwrite`), supports custom `Reduce(fn)` overrides, and exposes `State.explain()` + `State.to_typed_dict()`.
    - `SmartState` dynamically generates `TypedDict` schemas with `add_messages`, merges middleware `state_schema` definitions, and normalizes raw strings/dicts/tuples into LangChain messages.
 
-3. **Dual-Mechanism Onion Middleware (`AgentMiddleware`, `@before_model`, `@wrap_model_call`, `@dynamic_prompt`)**
+3. **Dual-Mechanism Onion Middleware (`AgentMiddleware`, `langcomp.middleware`)**
    - Composable lifecycle hooks (`before_agent`, `before_model`, `after_model`, `after_agent`) with typed `JumpTo` routing via LangGraph `Command`.
-   - Immutable onion wrappers (`ModelRequest`, `ToolCallRequest`) for retries, caching, dynamic prompts, and policy enforcement.
-   - Built-in adapters plugging langcomp's memory and guardrails directly into the loop: `ContextBufferMiddleware`, `AutoSummarizerMiddleware`, `ToolGuardMiddleware`, and `ApprovalGateMiddleware`.
+   - Immutable onion wrappers (`ModelRequest`, `ToolCallRequest`) for retries, caching, dynamic prompts (`@dynamic_prompt`), and policy enforcement.
+   - Built-in adapters in `langcomp.middleware` plugging langcomp's memory and guardrails directly into the loop: `ContextBufferMiddleware`, `AutoSummarizerMiddleware`, `ToolGuardMiddleware`, and `ApprovalGateMiddleware`.
 
-4. **Lazy Provider Registry (`resolve_model`, `register_provider`)**
-   - Resolve `"provider:model"` specs (`openai:...`, `google_genai:...`, `openrouter:...`, or custom providers) lazily without forcing unused provider SDK dependencies.
-   - Actionable typed exceptions under `LangcompError` (`InvalidModelSpecError`, `UnknownProviderError`, `ProviderNotInstalledError`, `MissingApiKeyError`, `UnknownToolError`).
+4. **Lazy Provider Registry (`resolve_model`, `langcomp.models`)**
+   - Resolve `"provider:model"` specs (`openai:...`, `google_genai:...`, `openrouter:...`, or custom providers via `register_provider`) lazily without forcing unused provider SDK dependencies.
+   - Actionable typed exceptions under `LangcompError` in `langcomp.errors` (`InvalidModelSpecError`, `UnknownProviderError`, `ProviderNotInstalledError`, `MissingApiKeyError`, `UnknownToolError`).
 
-5. **Deterministic Offline Testing (`FakeModel`, `run_and_snapshot`, `DryRunner`)**
+5. **Deterministic Offline Testing (`FakeModel`, `langcomp.testing`, `langcomp.devtools`)**
    - `FakeModel(BaseChatModel)`: scripted multi-turn chat double supporting `tool_calls`, `usage_metadata`, `.calls` prompt inspection, and `.bound_tool_names` with zero network calls.
-   - `run_and_snapshot()`: records clean JSON snapshots on first run and raises `SnapshotMismatchError` on output drift.
-   - `DryRunner`: executes individual compiled graph nodes directly against state dictionaries.
+   - `run_and_snapshot()` / `arun_and_snapshot()` (`langcomp.testing`): records clean JSON snapshots on first run and raises `SnapshotMismatchError` on output drift.
+   - `DryRunner` (`langcomp.devtools`): executes individual compiled graph nodes directly against state dictionaries.
 
 6. **Zero-Cloud Local Observability (`TraceCollector`, `summarize`, `GraphVisualizer`)**
    - `TraceCollector(BaseCallbackHandler)` logs per-node latency, input/output tokens, estimated USD cost, and `langgraph_checkpoint_ns` subagent depth to local `.jsonl` files.
-   - `GraphVisualizer.to_mermaid()` and zero-dependency `GraphVisualizer.to_ascii()` diagram exporters.
+   - `GraphVisualizer.to_mermaid()` and zero-dependency `GraphVisualizer.to_ascii()` (`langcomp.devtools`) diagram exporters.
 
 7. **Swarm & Hierarchical Subagent Teams (`SwarmPool`, `SubAgent`, `Team`)**
    - `SwarmPool` wraps agents or callables as context-isolated LangChain tools or DeepAgents subagent dicts.
-   - `Team` composes arbitrarily nested DeepAgents subagent trees with uniform transitive field inheritance (`system_prompt`, `tools`, `model`, `skills`, `middleware`).
+   - `Team` composes arbitrarily nested subagent trees with uniform transitive field inheritance (`system_prompt`, `tools`, `model`, `skills`, `middleware`). `Team.compile(backend="langcomp" | "deepagents")` compiles natively into a `langcomp.Agent` by default (`backend="langcomp"`) with zero `deepagents` dependency, or into a DeepAgents graph when `backend="deepagents"` is requested.
 
-8. **Memory, Guardrails & Durability (`ContextBuffer`, `AutoSummarizer`, `ToolGuard`, `ApprovalGate`, `checkpointer`)**
-   - Sliding-window message trimming and automatic conversation summarization.
-   - Sync/async `ToolGuard` retries + fallbacks and `ApprovalGate` enforcement (Pydantic v2 `BaseTool` safe).
+8. **Memory, Guardrails & Durability (`langcomp.memory`, `langcomp.tools`, `checkpointer`)**
+   - Sliding-window message trimming (`ContextBuffer`) and automatic conversation summarization (`AutoSummarizer`) in `langcomp.memory`.
+   - Sync/async `ToolGuard` retries + fallbacks and `ApprovalGate` enforcement (`langcomp.tools`, Pydantic v2 `BaseTool` safe).
    - `checkpointer("memory" | "sqlite" | "postgres")` preset factory with explicit durability warning for in-memory state.
 
 ---
@@ -111,12 +111,11 @@ from langchain_core.messages import AIMessage
 from langchain_core.tools import tool
 from langcomp import (
     AgentBuilder,
-    ContextBufferMiddleware,
     FakeModel,
-    ToolGuardMiddleware,
     TraceCollector,
     summarize,
 )
+from langcomp.middleware import ContextBufferMiddleware, ToolGuardMiddleware
 
 @tool
 def multiply(a: int, b: int) -> int:

@@ -11,7 +11,8 @@ from pathlib import Path
 from langchain_core.messages import AIMessage
 from langchain_core.tools import tool
 
-from langcomp import AgentBuilder, FakeModel, TraceCollector, run_and_snapshot, summarize
+from langcomp import AgentBuilder, FakeModel, TraceCollector, summarize
+from langcomp.testing import run_and_snapshot
 
 
 @tool

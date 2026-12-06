@@ -12,14 +12,9 @@ from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, Too
 from langchain_core.tools import tool
 from pydantic import BaseModel
 
-from langcomp import (
-    AgentBuilder,
-    FakeModel,
-    ScriptExhaustedError,
-    SnapshotMismatchError,
-    arun_and_snapshot,
-    run_and_snapshot,
-)
+from langcomp import AgentBuilder, FakeModel
+from langcomp.errors import ScriptExhaustedError, SnapshotMismatchError
+from langcomp.testing import arun_and_snapshot, run_and_snapshot
 
 
 async def test_fake_model_playback_reset_exhaustion_stream_and_binding() -> None:

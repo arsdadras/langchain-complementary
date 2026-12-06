@@ -10,21 +10,21 @@ from langchain_core.messages import AIMessage
 from langchain_core.tools import tool
 
 from langcomp import (
-    DEFAULT_MODEL,
     AgentBuilder,
-    ApprovalGate,
-    ApprovalGateMiddleware,
-    ContextBufferMiddleware,
     FakeModel,
-    GraphVisualizer,
-    ModelRequest,
-    ToolGuardMiddleware,
     TraceCollector,
-    dynamic_prompt,
-    known_providers,
-    parse_model_spec,
     summarize,
 )
+from langcomp.devtools import GraphVisualizer
+from langcomp.middleware import (
+    ApprovalGateMiddleware,
+    ContextBufferMiddleware,
+    ModelRequest,
+    ToolGuardMiddleware,
+    dynamic_prompt,
+)
+from langcomp.models import DEFAULT_MODEL, known_providers, parse_model_spec
+from langcomp.tools import ApprovalGate
 
 
 @tool

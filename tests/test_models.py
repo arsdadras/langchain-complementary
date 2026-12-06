@@ -8,21 +8,22 @@ from typing import Any
 
 import pytest
 
-from langcomp import (
-    CAPABLE_MODEL,
-    DEFAULT_MODEL,
+from langcomp import FakeModel, resolve_model
+from langcomp.errors import (
     ConfigurationError,
-    FakeModel,
     InvalidModelSpecError,
     MissingApiKeyError,
     ProviderNotInstalledError,
-    ProviderSpec,
     UnknownProviderError,
+)
+from langcomp.models import (
+    CAPABLE_MODEL,
+    DEFAULT_MODEL,
+    ProviderSpec,
     get_provider,
     known_providers,
     parse_model_spec,
     register_provider,
-    resolve_model,
     unregister_provider,
 )
 

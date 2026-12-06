@@ -23,7 +23,7 @@ Crucially, `ContextBuffer.trim()` is **tool-call-pair-safe**: if the sliding win
 
 ```python
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
-from langcomp import ContextBuffer
+from langcomp.memory import ContextBuffer
 
 messages = [
     SystemMessage(content="You are a support assistant."),
@@ -67,7 +67,7 @@ Instead of dropping older context completely, `AutoSummarizer` compresses earlie
 
 ```python
 from langchain_core.messages import AIMessage, HumanMessage
-from langcomp import AutoSummarizer
+from langcomp.memory import AutoSummarizer
 
 history = []
 for i in range(1, 8):
@@ -96,7 +96,7 @@ In async workflows (`ainvoke`/`astream`), use `await summarizer.asummarize_messa
 ```python
 import asyncio
 from langchain_core.messages import AIMessage, HumanMessage
-from langcomp import AutoSummarizer
+from langcomp.memory import AutoSummarizer
 
 async def async_llm_summarizer(transcript: str) -> str:
     # In production, await your fast/cheap chat model here
@@ -127,12 +127,8 @@ To automatically trim or summarize before every model call without altering pers
 ### `ContextBufferMiddleware`
 
 ```python
-from langcomp import (
-    ContextBufferMiddleware,
-    FakeModel,
-    checkpointer,
-    create_agent,
-)
+from langcomp import FakeModel, checkpointer, create_agent
+from langcomp.middleware import ContextBufferMiddleware
 
 model = FakeModel(script=["Reply 1", "Reply 2", "Reply 3"])
 agent = create_agent(
@@ -157,7 +153,8 @@ print("Messages persisted in state:", len(agent.get_state(cfg).values["messages"
 `AutoSummarizerMiddleware` supports both sync (`invoke`) and async (`ainvoke`) execution and caches the computed summary for unchanged message prefixes so repeated model turns within a tool loop do not re-summarize the same prefix.
 
 ```python
-from langcomp import AgentBuilder, AutoSummarizerMiddleware, FakeModel
+from langcomp import AgentBuilder, FakeModel
+from langcomp.middleware import AutoSummarizerMiddleware
 
 def fast_summary(transcript: str) -> str:
     return f"Summary of {len(transcript.splitlines())} prior turns."

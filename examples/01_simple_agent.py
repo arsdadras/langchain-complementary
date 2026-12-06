@@ -5,7 +5,8 @@ Demonstrates building stateful agents without graph ceremony.
 
 from langchain_core.messages import AIMessage
 
-from langcomp import AgentBuilder, GraphVisualizer
+from langcomp import AgentBuilder
+from langcomp.devtools import GraphVisualizer
 
 
 def step_analyze(state):

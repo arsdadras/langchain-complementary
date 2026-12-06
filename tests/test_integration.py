@@ -10,19 +10,21 @@ from langchain_core.tools import BaseTool
 
 from langcomp import (
     AgentBuilder,
-    ApprovalGate,
-    ApprovalGateMiddleware,
-    ContextBufferMiddleware,
     FakeModel,
-    GraphVisualizer,
     SwarmPool,
-    ToolGuardMiddleware,
     TraceCollector,
     checkpointer,
     create_agent,
-    run_and_snapshot,
     summarize,
 )
+from langcomp.devtools import GraphVisualizer
+from langcomp.middleware import (
+    ApprovalGateMiddleware,
+    ContextBufferMiddleware,
+    ToolGuardMiddleware,
+)
+from langcomp.testing import run_and_snapshot
+from langcomp.tools import ApprovalGate
 
 
 def test_traced_react_loop_with_callbacks_and_mermaid(add_tool: BaseTool) -> None:

@@ -8,7 +8,8 @@ import pytest
 from langchain_core.callbacks import CallbackManagerForToolRun
 from langchain_core.tools import BaseTool, StructuredTool, tool
 
-from langcomp import ApprovalGate, ApprovalRejectedError, ToolExecutionError, ToolGuard
+from langcomp.errors import ApprovalRejectedError, ToolExecutionError
+from langcomp.tools import ApprovalGate, ToolGuard
 from langcomp.tools.guard import _is_framework_injected_param
 
 

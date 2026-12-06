@@ -11,15 +11,8 @@ import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, LLMResult
 
-from langcomp import (
-    AgentBuilder,
-    DryRunner,
-    FakeModel,
-    GraphVisualizer,
-    TraceCollector,
-    node,
-    summarize,
-)
+from langcomp import AgentBuilder, FakeModel, TraceCollector, node, summarize
+from langcomp.devtools import DryRunner, GraphVisualizer
 
 
 def test_trace_collector_tokens_cost_jsonl_and_summarize(tmp_path: Path) -> None:

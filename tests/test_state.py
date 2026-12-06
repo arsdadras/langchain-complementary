@@ -16,17 +16,9 @@ from langchain_core.messages import (
 from langgraph.graph.message import add_messages
 from pydantic import AfterValidator
 
-from langcomp import (
-    AgentBuilder,
-    Reduce,
-    ReducerConflictError,
-    SmartState,
-    State,
-    merge_dicts,
-    node,
-    overwrite,
-)
-from langcomp.core.state import merge_state_schemas
+from langcomp import AgentBuilder, Reduce, SmartState, State, node
+from langcomp.core import merge_dicts, merge_state_schemas, overwrite
+from langcomp.errors import ReducerConflictError
 
 
 def _keep_max(a: int, b: int) -> int:

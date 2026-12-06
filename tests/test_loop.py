@@ -14,17 +14,15 @@ from langgraph.types import Command, interrupt
 
 from langcomp import (
     AgentBuilder,
-    ApprovalGate,
-    ApprovalRejectedError,
-    ConfigurationError,
     FakeModel,
-    ToolGuardMiddleware,
     TraceCollector,
     checkpointer,
     create_agent,
-    wrap_model_call,
 )
 from langcomp.core.loop import normalize_tools
+from langcomp.errors import ApprovalRejectedError, ConfigurationError
+from langcomp.middleware import ToolGuardMiddleware, wrap_model_call
+from langcomp.tools import ApprovalGate
 
 
 def _multiply(a: int, b: int) -> int:

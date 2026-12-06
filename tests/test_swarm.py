@@ -16,16 +16,18 @@ from langcomp import (
     Agent,
     AgentBuilder,
     AgentMiddleware,
-    ConfigurationError,
-    ContextBufferMiddleware,
     FakeModel,
-    ModelHandler,
-    ModelRequest,
-    ModelResponse,
     SubAgent,
     SwarmPool,
     Team,
     TraceCollector,
+)
+from langcomp.errors import ConfigurationError
+from langcomp.middleware import (
+    ContextBufferMiddleware,
+    ModelHandler,
+    ModelRequest,
+    ModelResponse,
 )
 from langcomp.swarm.pool import _merge_subagent_config
 

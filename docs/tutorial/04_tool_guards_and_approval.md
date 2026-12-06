@@ -17,7 +17,8 @@ External APIs, databases, and remote services fail intermittently. `ToolGuard` w
 
 ```python
 from langchain_core.tools import tool
-from langcomp import ToolExecutionError, ToolGuard
+from langcomp.errors import ToolExecutionError
+from langcomp.tools import ToolGuard
 
 # Stateful closure (no mutable globals needed)
 def make_flaky_fetcher(fail_times: int):
@@ -77,7 +78,8 @@ Sensitive actions (deleting database rows, sending external emails, transferring
 ```python
 import asyncio
 from langchain_core.tools import tool
-from langcomp import ApprovalGate, ApprovalRejectedError
+from langcomp.errors import ApprovalRejectedError
+from langcomp.tools import ApprovalGate
 
 # Fail-closed default: denies everything until a policy is provided
 locked_gate = ApprovalGate()
@@ -158,13 +160,9 @@ This guarantees that:
 ```python
 from langchain_core.messages import AIMessage
 from langchain_core.tools import tool
-from langcomp import (
-    ApprovalGate,
-    ApprovalGateMiddleware,
-    FakeModel,
-    ToolGuardMiddleware,
-    create_agent,
-)
+from langcomp import FakeModel, create_agent
+from langcomp.middleware import ApprovalGateMiddleware, ToolGuardMiddleware
+from langcomp.tools import ApprovalGate
 
 attempts = {"count": 0}
 

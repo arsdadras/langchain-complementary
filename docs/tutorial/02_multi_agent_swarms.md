@@ -3,7 +3,7 @@
 In this chapter, you will orchestrate multi-agent systems in two complementary ways:
 
 1. **`SwarmPool` & `SubAgent`** — flat, context-isolated tool delegation that works with any `langcomp` `Agent`, LangGraph runnable, or plain Python sync/async callable.
-2. **`Team`** — arbitrarily nested hierarchical subagent trees with transitive configuration inheritance, compiled over **DeepAgents** via `Team.compile()`.
+2. **`Team`** — arbitrarily nested hierarchical subagent trees with transitive configuration inheritance, compiled natively into a `langcomp.Agent` by default (`backend="langcomp"`) or over **DeepAgents** via `Team.compile(backend="deepagents")`.
 
 ---
 
@@ -205,23 +205,27 @@ def lookup_status(service: str) -> str:
 
 ## 4. Hierarchical Multi-Agent Trees with `Team`
 
-When a flat pool is not enough, `langcomp.Team` lets you model arbitrarily nested hierarchies (e.g., Director -> Leads -> Specialists) and compile the entire tree into a **DeepAgents** graph with `Team.compile()`.
+When a flat pool is not enough, `langcomp.Team` lets you model arbitrarily nested hierarchies (e.g., Director -> Leads -> Specialists) and compile the entire tree via `Team.compile(backend="langcomp" | "deepagents")`.
+
+### Compilation Backends
+
+- **`backend="langcomp"` (default):** Compiles the entire `Team` hierarchy natively into a `langcomp.Agent` (using `SwarmPool` + `create_agent()` under the hood) with **zero `deepagents` dependency**, supporting `langcomp` `AgentMiddleware` and `TraceCollector` propagation across all child levels.
+- **`backend="deepagents"`:** Compiles intermediate teams into DeepAgents `CompiledSubAgent` graphs and leaf teams into declarative subagent specs. Requires `pip install 'langcomp[deepagents]'` (Python 3.14+).
 
 ### Key Features of `Team`
 
 - **Transitive Inheritance:** Optional fields (`system_prompt`, `tools`, `model`, `skills`, `middleware`) automatically inherit from parent to child unless explicitly overridden on a child `Team`.
-- **Recursive Compilation:** Intermediate teams with `children` compile into DeepAgents `CompiledSubAgent` graphs; leaf teams compile into declarative subagent specs.
 - **Built-in Safety Checks:**
   - Rejects duplicate sibling names and empty names (`ValueError`).
   - Rejects `"general-purpose"` as a child name so it cannot silently shadow DeepAgents' built-in general-purpose subagent (`ValueError`).
   - Detects cycles in `children` and enforces a maximum nesting depth of 32 (`ConfigurationError`).
 
 > [!NOTE]
-> Constructing and inspecting `Team` trees requires only core `langcomp`. Calling `Team.compile()` lazily imports `deepagents` and requires `pip install 'langcomp[deepagents]'` (Python 3.14+).
+> Constructing and compiling `Team` trees with the default `backend="langcomp"` requires only core `langcomp`. Calling `Team.compile(backend="deepagents")` lazily imports `deepagents` and requires `pip install 'langcomp[deepagents]'` (Python 3.14+).
 
 ```python
 from langchain_core.tools import tool
-from langcomp import Agent, Team
+from langcomp import FakeModel, Team
 
 @tool
 def search_docs(query: str) -> str:
@@ -259,12 +263,16 @@ engineering_director = Team(
     children=[backend_lead],
 )
 
-# Compile into a runnable DeepAgents graph (requires `langcomp[deepagents]`):
-# deep_runnable = engineering_director.compile(checkpointer=saver)
+# Default native compilation into a langcomp.Agent (zero deepagents dependency):
+# native_director = engineering_director.compile(checkpointer=saver)
+
+# Or compile into a DeepAgents graph (requires `langcomp[deepagents]`):
+# from langcomp import Agent
+# deep_runnable = engineering_director.compile(backend="deepagents", checkpointer=saver)
 # director_agent = Agent.from_runnable(deep_runnable, name="EngineeringDirector")
 ```
 
-You can also override the root model at compile time via `engineering_director.compile(model="google_genai:gemini-2.5-flash")`.
+You can also override the root model at compile time via `engineering_director.compile(model="google_genai:gemini-2.5-flash")`, or test offline with `FakeModel`.
 
 ---
 
@@ -272,4 +280,4 @@ You can also override the root model at compile time via `engineering_director.c
 
 - [x] Use `SwarmPool` and `SubAgent` (`run`, `arun`, `as_tool`) for flat, context-isolated tool delegation.
 - [x] Understand the difference between `langcomp.create_agent()` and `langchain.agents.create_agent()`, and use `Agent.from_runnable()` / `to_deepagents_subagent_dict()` for interoperability.
-- [x] Use `Team` and `Team.compile()` for nested hierarchical multi-agent trees with transitive inheritance and cycle protection.
+- [x] Use `Team` and `Team.compile(backend="langcomp" | "deepagents")` for nested hierarchical multi-agent trees with transitive inheritance and cycle protection.
