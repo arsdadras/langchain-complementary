@@ -217,7 +217,7 @@ When a flat pool is not enough, `langcomp.Team` lets you model arbitrarily neste
   - Detects cycles in `children` and enforces a maximum nesting depth of 32 (`ConfigurationError`).
 
 > [!NOTE]
-> Constructing and inspecting `Team` trees requires only core `langcomp`. Calling `Team.compile()` lazily imports `deepagents` and requires `pip install 'langcomp[deepagents]'` (Python >= 3.11).
+> Constructing and inspecting `Team` trees requires only core `langcomp`. Calling `Team.compile()` lazily imports `deepagents` and requires `pip install 'langcomp[deepagents]'` (Python 3.14+).
 
 ```python
 from langchain_core.tools import tool

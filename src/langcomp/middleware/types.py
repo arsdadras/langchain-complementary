@@ -6,7 +6,7 @@ import dataclasses
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AnyMessage, ToolCall, ToolMessage
@@ -56,7 +56,7 @@ class ModelRequest:
     state: Mapping[str, Any]
     config: Mapping[str, Any] | None = None
 
-    def override(self, **changes: Any) -> ModelRequest:
+    def override(self, **changes: Any) -> Self:
         """Return a new :class:`ModelRequest` with the specified fields replaced."""
         return dataclasses.replace(self, **changes)
 
@@ -90,7 +90,7 @@ class ToolCallRequest:
     state: Mapping[str, Any]
     config: Mapping[str, Any] | None = None
 
-    def override(self, **changes: Any) -> ToolCallRequest:
+    def override(self, **changes: Any) -> Self:
         """Return a new :class:`ToolCallRequest` with the specified fields replaced."""
         return dataclasses.replace(self, **changes)
 

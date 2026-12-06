@@ -4,29 +4,26 @@ build-backend = "hatchling.build"
 
 [project]
 name = "langcomp"
-version = "0.2.0"
+version = "0.2.1"
 description = "A developer-friendly, high-level complementary framework for LangChain, LangGraph, and DeepAgents."
 readme = "README.md"
 authors = [
     { name = "AR_S.DADRAS", email = "arsdadras@github.com" }
 ]
 license = { text = "MIT" }
-requires-python = ">=3.10"
+requires-python = ">=3.14"
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Typing :: Typed",
 ]
 dependencies = [
-    "langchain-core>=0.3.0,<2.0.0",
-    "langgraph>=0.2.0,<2.0.0",
-    "pydantic>=2.0.0,<3.0.0",
+    "langchain-core>=1.0.0,<2.0.0",
+    "langgraph>=1.0.0,<2.0.0",
+    "pydantic>=2.10.0,<3.0.0",
 ]
 
 [project.urls]
@@ -49,7 +46,7 @@ postgres = [
     "psycopg[binary]>=3.1.0,<4.0.0",
 ]
 deepagents = [
-    "deepagents>=0.1.0; python_version >= '3.11'",
+    "deepagents>=0.1.0",
 ]
 visualizer = [
     "grandalf>=0.8.0",
@@ -74,7 +71,7 @@ testpaths = [
 ]
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py314"
 line-length = 100
 
 [tool.ruff.lint]
@@ -82,7 +79,7 @@ select = ["E", "F", "I", "W", "B", "UP"]
 ignore = ["E501"]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.14"
 warn_unused_ignores = true
 warn_redundant_casts = true
 ignore_missing_imports = true

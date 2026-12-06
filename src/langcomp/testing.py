@@ -13,7 +13,7 @@ import tempfile
 import threading
 from collections.abc import AsyncIterator, Iterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, ToolMessage
@@ -94,7 +94,7 @@ class FakeModel(BaseChatModel):
             self._playback.bound_tool_names = ()
         self._local_bound_tool_names = None
 
-    def bind_tools(self, tools: Sequence[Any], **kwargs: Any) -> FakeModel:
+    def bind_tools(self, tools: Sequence[Any], **kwargs: Any) -> Self:
         """Return a non-mutating bound clone recording the bound tool names."""
         del kwargs
         names = tuple(_extract_tool_name(t) for t in tools)

@@ -6,12 +6,13 @@ and State / Reduce (Pydantic-based schemas with type-inferred reducers & explain
 
 from __future__ import annotations
 
+import annotationlib
 import inspect
 import operator
 import types
 import typing
 from collections.abc import Callable, Mapping, Sequence
-from typing import Annotated, Any, get_type_hints
+from typing import Annotated, Any
 
 from langchain_core.messages import (
     AIMessage,
@@ -105,13 +106,19 @@ def _is_reducer_metadata(meta: Any) -> bool:
 
 
 def _extract_schema_annotations(schema: type[Any]) -> dict[str, Any]:
-    """Extract field annotations from a TypedDict, Pydantic State, or annotated dict class."""
+    """Extract field annotations from a TypedDict, Pydantic State, or PEP 649 annotated class."""
     if isinstance(schema, type) and issubclass(schema, State):
         return dict(schema._annotated_fields())
     try:
-        return dict(get_type_hints(schema, include_extras=True))
-    except Exception:  # noqa: BLE001 - fall back to raw annotations if forward refs fail
-        return dict(getattr(schema, "__annotations__", {}))
+        return dict(
+            annotationlib.get_annotations(
+                schema, format=annotationlib.Format.VALUE, eval_str=True
+            )
+        )
+    except Exception:  # noqa: BLE001 - fall back to FORWARDREF proxies if forward refs are unresolved
+        return dict(
+            annotationlib.get_annotations(schema, format=annotationlib.Format.FORWARDREF)
+        )
 
 
 def extract_schema_reducers(schema: type[Any]) -> dict[str, Callable[[Any, Any], Any]]:

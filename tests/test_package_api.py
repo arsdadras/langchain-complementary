@@ -61,3 +61,12 @@ def test_devtools_testing_deprecation_shim() -> None:
     assert mod.FakeModel is langcomp.FakeModel
     assert mod.run_and_snapshot is langcomp.run_and_snapshot
     assert mod.arun_and_snapshot is langcomp.arun_and_snapshot
+
+
+def test_python_314_baseline_and_version_metadata() -> None:
+    from importlib.metadata import metadata
+
+    assert sys.version_info >= (3, 14)
+    assert langcomp.__version__ == "0.2.1"
+    pkg_meta = metadata("langcomp")
+    assert pkg_meta["Requires-Python"] == ">=3.14"

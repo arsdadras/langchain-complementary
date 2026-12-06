@@ -159,7 +159,7 @@ def checkpointer(
             "Postgres persistence. Install it with: pip install 'langcomp[postgres]'"
         ) from exc
 
-    conn = Connection.connect(
+    pg_conn = Connection.connect(
         uri,
         autocommit=True,
         prepare_threshold=0,
@@ -167,11 +167,11 @@ def checkpointer(
         connect_timeout=10,
     )
     try:
-        saver = PostgresSaver(conn)
+        saver = PostgresSaver(pg_conn)
         saver.setup()
-        return _attach_close(saver, conn.close)
+        return _attach_close(saver, pg_conn.close)
     except Exception:
-        conn.close()
+        pg_conn.close()
         raise
 
 
@@ -214,6 +214,8 @@ def managed_checkpointer(
         ) from exc
 
     try:
+        from psycopg import Connection
+        from psycopg.rows import dict_row
         from psycopg_pool import ConnectionPool
     except ImportError:
         with PostgresSaver.from_conn_string(uri) as saver:
@@ -221,9 +223,14 @@ def managed_checkpointer(
             yield saver
         return
 
-    with ConnectionPool(
+    with ConnectionPool[Connection[dict[str, Any]]](
         conninfo=uri,
-        kwargs={"autocommit": True, "prepare_threshold": 0, "connect_timeout": 10},
+        kwargs={
+            "autocommit": True,
+            "prepare_threshold": 0,
+            "row_factory": dict_row,
+            "connect_timeout": 10,
+        },
         open=True,
     ) as pool:
         saver = PostgresSaver(pool)

@@ -20,7 +20,7 @@ Install optional extras for the specific integrations you use:
 | `google` | `pip install -e ".[google]"` | `langchain-google-genai` (`google_genai:*` provider) |
 | `sqlite` | `pip install -e ".[sqlite]"` | `langgraph-checkpoint-sqlite` (sync & async SQLite persistence) |
 | `postgres` | `pip install -e ".[postgres]"` | `langgraph-checkpoint-postgres` + `psycopg[binary]` |
-| `deepagents` | `pip install -e ".[deepagents]"` | `deepagents` for `Team.compile()` (Python >= 3.11) |
+| `deepagents` | `pip install -e ".[deepagents]"` | `deepagents` for `Team.compile()` (Python 3.14+) |
 | `visualizer` | `pip install -e ".[visualizer]"` | `grandalf` for box-drawing ASCII diagrams in `GraphVisualizer` |
 | `all` | `pip install -e ".[all]"` | All optional runtime extras above |
 | `dev` | `pip install -e ".[dev]"` | `pytest`, `pytest-asyncio`, `pytest-cov`, `mypy`, `ruff` |

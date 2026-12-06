@@ -34,7 +34,7 @@ graph TD
 
 ## Prerequisites
 
-- Python 3.10 or higher (Python 3.11+ is required for the optional `deepagents` extra used by `Team.compile()`)
+- Python 3.14+ (required for core and all optional extras including `deepagents` used by `Team.compile()`)
 - Basic familiarity with LLM agent concepts (messages, tools, state)
 - Standard Python virtual environment tooling (`venv`, `uv`, or `conda`)
 
@@ -62,7 +62,7 @@ pip install -e ".[sqlite]"       # SQLite sync & async checkpointers
 pip install -e ".[postgres]"     # PostgreSQL sync & async checkpointers
 
 # Hierarchical teams & ASCII graph rendering
-pip install -e ".[deepagents]"   # Required for Team.compile() (Python >= 3.11)
+pip install -e ".[deepagents]"   # Required for Team.compile() (Python 3.14+)
 pip install -e ".[visualizer]"   # grandalf ASCII layout engine
 
 # Everything (or dev tooling)

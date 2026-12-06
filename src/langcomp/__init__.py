@@ -10,7 +10,7 @@ from importlib.metadata import PackageNotFoundError, version
 try:
     __version__ = version("langcomp")
 except PackageNotFoundError:  # pragma: no cover - source checkout without metadata
-    __version__ = "0.2.0"
+    __version__ = "0.2.1"
 
 from langcomp.core.agent import Agent, AgentBuilder, Node, agent, create_agent, node
 from langcomp.core.state import Reduce, SmartState, State, merge_dicts, overwrite

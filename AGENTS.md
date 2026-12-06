@@ -2,9 +2,9 @@
 
 ## Project Context
 
-This is **`langcomp`** — a lightweight, developer-friendly complementary framework on top of LangChain, LangGraph, and DeepAgents (Python 3.10+).
+This is **`langcomp`** — a lightweight, developer-friendly complementary framework on top of LangChain, LangGraph, and DeepAgents (Python 3.14+).
 
-- **Language / framework:** Python 3.10+, `langchain-core`, `langgraph`, `pydantic` v2 (optional extras: `google`, `openai`, `sqlite`, `postgres`, `deepagents`, `visualizer`)
+- **Language / framework:** Python 3.14+, `langchain-core`, `langgraph`, `pydantic` v2 (optional extras: `google`, `openai`, `sqlite`, `postgres`, `deepagents`, `visualizer`)
 - **Package layout:** `src/langcomp/` (`core/`, `middleware/`, `models/`, `memory/`, `tools/`, `swarm/`, `devtools/`, `errors.py`, `persistence.py`, `testing.py`)
 - **Package manager:** `uv` (`pyproject.toml`, `uv.lock`)
 - **Test runner:** `uv run pytest -v` (coverage: `uv run pytest --cov=langcomp --cov-report=term-missing`)

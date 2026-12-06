@@ -219,3 +219,27 @@ def test_merge_state_schemas_and_helpers() -> None:
     merged = merge_state_schemas(WorkflowState, [], ensure_messages=True)
     assert "messages" in merged.__annotations__
     assert "items" in merged.__annotations__
+
+
+def test_pep649_deferred_annotations_with_unresolved_forward_ref_preserve_reducers() -> None:
+    import operator
+    from typing import Annotated, TypedDict
+
+    from langcomp.core.state import extract_schema_reducers
+
+    ns: dict[str, object] = {"Annotated": Annotated, "TypedDict": TypedDict, "operator": operator}
+    exec(
+        compile(
+            "class DeferredSchema(TypedDict):\n"
+            "    items: Annotated[list[str], operator.add]\n"
+            "    pending: UnresolvedFutureModel\n",
+            "<string>",
+            "exec",
+            dont_inherit=True,
+        ),
+        ns,
+    )
+    schema = ns["DeferredSchema"]
+    assert isinstance(schema, type)
+    reducers = extract_schema_reducers(schema)
+    assert reducers == {"items": operator.add}

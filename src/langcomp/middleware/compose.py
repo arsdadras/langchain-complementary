@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import functools
 from collections.abc import Awaitable, Callable, Sequence
-from typing import TypeVar
 
 from langcomp.middleware.base import AgentMiddleware
 from langcomp.middleware.types import (
@@ -14,9 +13,6 @@ from langcomp.middleware.types import (
     ModelHandler,
     ToolHandler,
 )
-
-_ReqT = TypeVar("_ReqT")
-_RespT = TypeVar("_RespT")
 
 
 def normalize_middleware(item: AgentMiddleware) -> AgentMiddleware:
@@ -28,20 +24,20 @@ def normalize_middleware(item: AgentMiddleware) -> AgentMiddleware:
     )
 
 
-def _compose_sync_wrappers(
+def _compose_sync_wrappers[ReqT, RespT](
     middlewares: Sequence[AgentMiddleware],
     hook_name: str,
-    core_handler: Callable[[_ReqT], _RespT],
-) -> Callable[[_ReqT], _RespT]:
+    core_handler: Callable[[ReqT], RespT],
+) -> Callable[[ReqT], RespT]:
     active = [mw for mw in middlewares if mw.has_hook(hook_name)]
 
     def _wrap(
-        next_handler: Callable[[_ReqT], _RespT],
+        next_handler: Callable[[ReqT], RespT],
         mw: AgentMiddleware,
-    ) -> Callable[[_ReqT], _RespT]:
+    ) -> Callable[[ReqT], RespT]:
         hook = getattr(mw, hook_name)
 
-        def _call(request: _ReqT) -> _RespT:
+        def _call(request: ReqT) -> RespT:
             return hook(request, next_handler)
 
         return _call
@@ -49,12 +45,12 @@ def _compose_sync_wrappers(
     return functools.reduce(_wrap, reversed(active), core_handler)
 
 
-def _compose_async_wrappers(
+def _compose_async_wrappers[ReqT, RespT](
     middlewares: Sequence[AgentMiddleware],
     sync_hook_name: str,
     async_hook_name: str,
-    core_handler: Callable[[_ReqT], Awaitable[_RespT]],
-) -> Callable[[_ReqT], Awaitable[_RespT]]:
+    core_handler: Callable[[ReqT], Awaitable[RespT]],
+) -> Callable[[ReqT], Awaitable[RespT]]:
     active = [
         mw
         for mw in middlewares
@@ -62,26 +58,26 @@ def _compose_async_wrappers(
     ]
 
     def _wrap(
-        next_handler: Callable[[_ReqT], Awaitable[_RespT]],
+        next_handler: Callable[[ReqT], Awaitable[RespT]],
         mw: AgentMiddleware,
-    ) -> Callable[[_ReqT], Awaitable[_RespT]]:
+    ) -> Callable[[ReqT], Awaitable[RespT]]:
         if mw.has_hook(async_hook_name):
             async_hook = getattr(mw, async_hook_name)
 
-            async def _acall(request: _ReqT) -> _RespT:
+            async def _acall(request: ReqT) -> RespT:
                 return await async_hook(request, next_handler)
 
             return _acall
 
         sync_hook = getattr(mw, sync_hook_name)
 
-        async def _bridged_call(request: _ReqT) -> _RespT:
+        async def _bridged_call(request: ReqT) -> RespT:
             loop = asyncio.get_running_loop()
 
-            async def _await_next(modified_request: _ReqT) -> _RespT:
+            async def _await_next(modified_request: ReqT) -> RespT:
                 return await next_handler(modified_request)
 
-            def _sync_next(modified_request: _ReqT) -> _RespT:
+            def _sync_next(modified_request: ReqT) -> RespT:
                 future = asyncio.run_coroutine_threadsafe(_await_next(modified_request), loop)
                 return future.result()
 
