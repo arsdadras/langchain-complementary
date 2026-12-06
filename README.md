@@ -156,6 +156,7 @@ print(summarize(collector))
 ## Examples & Docs
 
 - Runnable offline examples live in [`examples/`](./examples/)
+  - End-to-end v0.3.0 reference app: [`examples/07_incident_triage_app.py`](./examples/07_incident_triage_app.py) — AI Incident Triage & Remediation Copilot (`State`, `AgentBuilder`, `Team`, `SubAgent`, `ContextBufferMiddleware`, `ToolGuardMiddleware`, `interrupt()` HITL, `@node(idempotent=True)`, SQLite `managed_checkpointer`, `TraceCollector`, and `GraphVisualizer`)
 - Full step-by-step tutorial chapters live in [`docs/tutorial/`](./docs/tutorial/INDEX.md)
 
 ---
