@@ -813,3 +813,96 @@ def test_parallel_tool_calls_respect_state_reducers() -> None:
     assert operator.add is not None
     res = ag.invoke("go")
     assert res["logs"] == ["c1", "c2"]
+
+
+def test_auto_summarizer_middleware_lru_cache_thread_safety_and_tool_call_fingerprints() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    summary_calls: list[str] = []
+
+    def counting_summarizer(text: str) -> str:
+        summary_calls.append(text)
+        return f"SUM({hash(text)})"
+
+    mw = AutoSummarizerMiddleware(
+        trigger_threshold=3,
+        keep_recent=1,
+        summarizer_func=counting_summarizer,
+        cache_size=2,
+    )
+
+    hist_a = [
+        HumanMessage("run a"),
+        AIMessage("", tool_calls=[{"id": "c1", "name": "echo_tool", "args": {"text": "alpha"}}]),
+        ToolMessage("out-alpha", tool_call_id="c1"),
+        HumanMessage("follow up"),
+    ]
+    hist_b = [
+        HumanMessage("run a"),
+        AIMessage("", tool_calls=[{"id": "c1", "name": "echo_tool", "args": {"text": "BETA"}}]),
+        ToolMessage("out-alpha", tool_call_id="c1"),
+        HumanMessage("follow up"),
+    ]
+
+    ag = create_agent(model=FakeModel(script=["r1", "r2"]), middleware=[mw])
+    ag.invoke(hist_a)
+    assert len(summary_calls) == 1
+    ag.invoke(hist_a)
+    assert len(summary_calls) == 1
+
+    # Distinct tool_calls with empty AIMessage.content MUST NOT collide
+    create_agent(model=FakeModel(script=["r3"]), middleware=[mw]).invoke(hist_b)
+    assert len(summary_calls) == 2
+
+    # Refresh hist_a so hist_b becomes LRU, then insert hist_c to evict hist_b
+    create_agent(model=FakeModel(script=["r4"]), middleware=[mw]).invoke(hist_a)
+    assert len(summary_calls) == 2
+
+    hist_c = [HumanMessage(f"c-{i}") for i in range(4)]
+    create_agent(model=FakeModel(script=["r5"]), middleware=[mw]).invoke(hist_c)
+    assert len(summary_calls) == 3
+
+    create_agent(model=FakeModel(script=["r6"]), middleware=[mw]).invoke(hist_a)
+    assert len(summary_calls) == 3
+
+    create_agent(model=FakeModel(script=["r7"]), middleware=[mw]).invoke(hist_b)
+    assert len(summary_calls) == 4
+
+    shared_mw = AutoSummarizerMiddleware(
+        trigger_threshold=2,
+        keep_recent=1,
+        summarizer_func=lambda txt: f"THREAD_SUM:{len(txt)}",
+        cache_size=8,
+    )
+
+    def _worker(tid: int) -> str:
+        m = FakeModel(script=[f"ans-{tid}"])
+        a = create_agent(model=m, middleware=[shared_mw])
+        res = a.invoke(
+            [HumanMessage(f"t{tid}-1"), HumanMessage(f"t{tid}-2"), HumanMessage(f"t{tid}-3")]
+        )
+        return str(res["messages"][-1].content)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        outputs = list(pool.map(_worker, range(12)))
+    assert outputs == [f"ans-{i}" for i in range(12)]
+
+    uncached_hits = 0
+
+    def uncached_fn(txt: str) -> str:
+        nonlocal uncached_hits
+        uncached_hits += 1
+        return f"U:{len(txt)}"
+
+    no_cache_mw = AutoSummarizerMiddleware(
+        trigger_threshold=2, keep_recent=1, summarizer_func=uncached_fn, cache_size=0
+    )
+    ag_nc = create_agent(model=FakeModel(script=["1", "2"]), middleware=[no_cache_mw])
+    ag_nc.invoke([HumanMessage("a"), HumanMessage("b"), HumanMessage("c")])
+    ag_nc.invoke([HumanMessage("a"), HumanMessage("b"), HumanMessage("c")])
+    assert uncached_hits == 2
+
+    with pytest.raises(ConfigurationError, match="cache_size"):
+        AutoSummarizerMiddleware(cache_size=-1)
+    with pytest.raises(ConfigurationError, match="cache_size"):
+        AutoSummarizerMiddleware(cache_size=True)  # type: ignore[arg-type]

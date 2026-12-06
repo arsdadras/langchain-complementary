@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
@@ -11,7 +13,7 @@ from langchain_core.messages import BaseMessage, ToolMessage
 from langgraph.errors import GraphBubbleUp
 
 from langcomp.errors import ApprovalRejectedError, ConfigurationError
-from langcomp.memory.buffer import AutoSummarizer, ContextBuffer
+from langcomp.memory.buffer import AutoSummarizer, ContextBuffer, _format_message_content
 from langcomp.middleware.base import AgentMiddleware
 from langcomp.middleware.types import (
     AsyncModelHandler,
@@ -105,7 +107,12 @@ class AutoSummarizerMiddleware(AgentMiddleware):
         summarizer_func: Callable[[str], str | Awaitable[str]] | None = None,
         trigger_threshold: int = _UNSET,
         keep_recent: int = _UNSET,
+        cache_size: int = 64,
     ) -> None:
+        if isinstance(cache_size, bool) or not isinstance(cache_size, int) or cache_size < 0:
+            raise ConfigurationError(
+                f"AutoSummarizerMiddleware cache_size must be a non-negative integer, got {cache_size!r}."
+            )
         if summarizer is not None:
             if trigger_threshold is not _UNSET or keep_recent is not _UNSET:
                 raise ConfigurationError(
@@ -119,29 +126,43 @@ class AutoSummarizerMiddleware(AgentMiddleware):
                 keep_recent=5 if keep_recent is _UNSET else keep_recent,
             )
         self.summarizer_func = summarizer_func
-        self._cached_prefix_key: tuple[tuple[str, str], ...] | None = None
-        self._cached_summary_output: str | None = None
+        self.cache_size = cache_size
+        self._cache_lock = threading.RLock()
+        self._summary_cache: OrderedDict[tuple[tuple[Any, ...], ...], str] = OrderedDict()
 
     @staticmethod
     def _extract_messages(request: ModelRequest) -> list[BaseMessage]:
         return [m for m in request.messages if isinstance(m, BaseMessage)]
 
-    def _prefix_key(self, messages: Sequence[BaseMessage]) -> tuple[tuple[str, str], ...]:
+    def _prefix_key(self, messages: Sequence[BaseMessage]) -> tuple[tuple[Any, ...], ...]:
         prefix_len = max(0, len(messages) - self.summarizer.keep_recent)
-        return tuple((m.__class__.__name__, str(m.content)) for m in messages[:prefix_len])
+        return tuple(
+            (
+                m.__class__.__name__,
+                _format_message_content(m),
+                getattr(m, "tool_call_id", None),
+                getattr(m, "name", None),
+            )
+            for m in messages[:prefix_len]
+        )
 
-    def _cached_summary_for(self, prefix_key: tuple[tuple[str, str], ...]) -> str | None:
-        if (
-            self.summarizer_func is not None
-            and self._cached_prefix_key == prefix_key
-            and self._cached_summary_output is not None
-        ):
-            return self._cached_summary_output
-        return None
+    def _cached_summary_for(self, prefix_key: tuple[tuple[Any, ...], ...]) -> str | None:
+        if self.summarizer_func is None or self.cache_size == 0:
+            return None
+        with self._cache_lock:
+            cached = self._summary_cache.get(prefix_key)
+            if cached is not None:
+                self._summary_cache.move_to_end(prefix_key)
+            return cached
 
-    def _update_cache(self, prefix_key: tuple[tuple[str, str], ...], summary: str) -> None:
-        self._cached_prefix_key = prefix_key
-        self._cached_summary_output = summary
+    def _update_cache(self, prefix_key: tuple[tuple[Any, ...], ...], summary: str) -> None:
+        if self.cache_size == 0:
+            return
+        with self._cache_lock:
+            self._summary_cache[prefix_key] = summary
+            self._summary_cache.move_to_end(prefix_key)
+            while len(self._summary_cache) > self.cache_size:
+                self._summary_cache.popitem(last=False)
 
     def _summarize_with_cache(self, messages: list[BaseMessage]) -> list[BaseMessage]:
         prefix_key = self._prefix_key(messages)
