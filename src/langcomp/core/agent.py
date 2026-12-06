@@ -58,6 +58,12 @@ class Node:
     name: str
     idempotent: bool = False
 
+    def __post_init__(self) -> None:
+        cleaned = self.name.strip() if isinstance(self.name, str) else ""
+        if not cleaned:
+            raise ValueError("Node requires a non-empty 'name'.")
+        self.name = cleaned
+
     def __call__(self, state: Any) -> Any:
         return self.fn(state)
 
@@ -91,7 +97,8 @@ def node(
     """
 
     def decorator(func: NodeFn) -> Node:
-        return Node(fn=func, name=name or func.__name__, idempotent=idempotent)
+        resolved_name = name if name is not None else func.__name__
+        return Node(fn=func, name=resolved_name, idempotent=idempotent)
 
     if fn is not None:
         return decorator(fn)
@@ -153,6 +160,10 @@ def _node_runner(n: Node) -> NodeFn:
     return sync_runner
 
 
+def _is_numeric(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float))
+
+
 def _diff_subgraph_output(
     inp: Mapping[str, Any],
     out: Mapping[str, Any],
@@ -172,28 +183,78 @@ def _diff_subgraph_output(
                 delta[key] = value
             continue
         reducer = reducers.get(key)
-        if (
-            reducer is operator.add
-            and isinstance(prev, list)
-            and isinstance(value, list)
-            and len(value) >= len(prev)
-            and value[: len(prev)] == prev
+        if reducer is operator.add:
+            if (
+                isinstance(prev, list)
+                and isinstance(value, list)
+                and len(value) >= len(prev)
+                and value[: len(prev)] == prev
+            ):
+                added_list = value[len(prev) :]
+                if added_list:
+                    delta[key] = added_list
+                continue
+            if (
+                isinstance(prev, tuple)
+                and isinstance(value, tuple)
+                and len(value) >= len(prev)
+                and value[: len(prev)] == prev
+            ):
+                added_tuple = value[len(prev) :]
+                if added_tuple:
+                    delta[key] = added_tuple
+                continue
+            if isinstance(prev, str) and isinstance(value, str) and value.startswith(prev):
+                added_str = value[len(prev) :]
+                if added_str:
+                    delta[key] = added_str
+                continue
+            if _is_numeric(prev) and _is_numeric(value):
+                diff = value - prev
+                if diff != 0:
+                    delta[key] = diff
+                continue
+        elif (
+            reducer is operator.or_
+            and isinstance(prev, (set, frozenset))
+            and isinstance(value, (set, frozenset))
+            and prev <= value
         ):
-            added = value[len(prev) :]
-            if added:
-                delta[key] = added
+            added_set = value - prev
+            if added_set:
+                delta[key] = added_set
             continue
-        if (
-            reducer is merge_dicts
-            and isinstance(prev, dict)
-            and isinstance(value, dict)
-        ):
+        elif reducer is merge_dicts and isinstance(prev, dict) and isinstance(value, dict):
             added_dict = {
                 dk: dv for dk, dv in value.items() if dk not in prev or prev[dk] != dv
             }
             if added_dict:
                 delta[key] = added_dict
             continue
+        elif callable(reducer) and value != prev:
+            if _is_numeric(prev) and _is_numeric(value):
+                try:
+                    if reducer(prev, value) != value:
+                        diff = value - prev
+                        if reducer(prev, diff) == value:
+                            delta[key] = diff
+                            continue
+                except Exception:  # noqa: BLE001 - fall back to full value when custom reducer rejects probe
+                    pass
+            elif (
+                isinstance(prev, list)
+                and isinstance(value, list)
+                and len(value) >= len(prev)
+                and value[: len(prev)] == prev
+            ):
+                added_list = value[len(prev) :]
+                try:
+                    if reducer(prev, value) != value and reducer(prev, added_list) == value:
+                        delta[key] = added_list
+                        continue
+                except Exception:  # noqa: BLE001 - fall back to full value when custom reducer rejects probe
+                    pass
+
         if value != prev:
             delta[key] = value
     return delta
@@ -535,12 +596,18 @@ class AgentBuilder:
     ) -> Self:
         """Register a graph node by ``(name, func)`` or by passing a :class:`Node`."""
         if isinstance(name_or_node, Node):
-            node_name = name_or_node.name
+            cleaned = name_or_node.name.strip() if isinstance(name_or_node.name, str) else ""
+            if not cleaned:
+                raise ValueError("add_node() requires a non-empty 'name'.")
+            node_name = cleaned
             node_obj: Node | NodeFn = name_or_node
         else:
             if func is None:
                 raise ValueError("add_node(name, func) requires a callable 'func'.")
-            node_name = name_or_node
+            cleaned = name_or_node.strip() if isinstance(name_or_node, str) else ""
+            if not cleaned:
+                raise ValueError("add_node() requires a non-empty 'name'.")
+            node_name = cleaned
             node_obj = func
 
         self._ensure_node_name_available(node_name)
@@ -601,8 +668,12 @@ class AgentBuilder:
             }
         elif isinstance(path_map, Sequence) and not isinstance(path_map, (str, bytes)):
             normalized_map = [v.name if isinstance(v, Node) else v for v in path_map]
-        else:
+        elif path_map is None:
             normalized_map = None
+        else:
+            raise TypeError(
+                "add_conditional_edges path_map must be a mapping, sequence of node names, or None."
+            )
         self._conditional_edges.append((source_name, path, normalized_map))
         return self
 
@@ -688,23 +759,24 @@ class AgentBuilder:
                 f"tools/middleware/system_prompt/model_kwargs/max_tool_concurrency are configured."
             )
 
+        if not self._custom_nodes and not self._agent_nodes and self._model is None:
+            raise ValueError(
+                "AgentBuilder requires either a model, custom nodes, or agent nodes to compile."
+            )
+
         if (
             not self._custom_nodes
             and not self._agent_nodes
             and not self._edges
             and not self._conditional_edges
         ):
-            if self._model is not None:
-                state_schema = self._build_state_schema()
-                compiled, resolved_schema = self._compile_model_agent(state_schema)
-                return Agent(
-                    name=self.name,
-                    compiled_graph=compiled,
-                    state_schema=resolved_schema,
-                    state_model=self._state_model,
-                )
-            raise ValueError(
-                "AgentBuilder requires either a model, custom nodes, or agent nodes to compile."
+            state_schema = self._build_state_schema()
+            compiled, resolved_schema = self._compile_model_agent(state_schema)
+            return Agent(
+                name=self.name,
+                compiled_graph=compiled,
+                state_schema=resolved_schema,
+                state_model=self._state_model,
             )
 
         mw_schemas = self._collect_middleware_schemas()

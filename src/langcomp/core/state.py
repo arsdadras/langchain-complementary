@@ -110,15 +110,22 @@ def _extract_schema_annotations(schema: type[Any]) -> dict[str, Any]:
     if isinstance(schema, type) and issubclass(schema, State):
         return dict(schema._annotated_fields())
     try:
-        return dict(
+        annotations = dict(
             annotationlib.get_annotations(
                 schema, format=annotationlib.Format.VALUE, eval_str=True
             )
         )
     except Exception:  # noqa: BLE001 - fall back to FORWARDREF proxies if forward refs are unresolved
-        return dict(
+        annotations = dict(
             annotationlib.get_annotations(schema, format=annotationlib.Format.FORWARDREF)
         )
+    for key, val in list(annotations.items()):
+        if isinstance(val, typing.ForwardRef):
+            try:
+                annotations[key] = val.evaluate()
+            except Exception:  # noqa: BLE001 - keep unresolved ForwardRef intact
+                pass
+    return annotations
 
 
 def extract_schema_reducers(schema: type[Any]) -> dict[str, Callable[[Any, Any], Any]]:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import operator
 from typing import Annotated, Any, TypedDict
 
 import pytest
@@ -17,11 +18,13 @@ from langcomp import (
     ConfigurationError,
     FakeModel,
     GraphVisualizer,
+    Reduce,
     State,
     agent,
     checkpointer,
     node,
 )
+from langcomp.core.agent import Node, _diff_subgraph_output
 from langcomp.middleware.types import ModelRequest, ModelResponse
 
 
@@ -300,6 +303,15 @@ def test_agent_builder_validation_errors() -> None:
         dup.add_node("step", lambda s: s)
 
     with pytest.raises(ValueError, match="non-empty"):
+        AgentBuilder("EmptyCustomNodeName").add_node("", lambda s: s)
+
+    with pytest.raises(ValueError, match="non-empty"):
+        AgentBuilder("WhitespaceCustomNodeName").add_node("   ", lambda s: s)
+
+    with pytest.raises(ValueError, match="non-empty"):
+        Node(fn=lambda s: s, name="   ")
+
+    with pytest.raises(ValueError, match="non-empty"):
         AgentBuilder("EmptyModelNodeName").with_model(FakeModel(script=["x"]), node_name="   ")
 
     with pytest.raises(ValueError, match="non-empty"):
@@ -367,6 +379,16 @@ def test_agent_builder_validation_errors() -> None:
     )
     with pytest.raises(ValueError, match="Conditional edge target"):
         bad_cond_list_target.compile()
+
+    with pytest.raises(TypeError, match="mapping, sequence"):
+        AgentBuilder("BadPathMap").add_node("a", lambda s: s).add_conditional_edges(
+            "a",
+            lambda s: "a",
+            "bad",  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(ValueError, match="requires either a model"):
+        AgentBuilder("EdgeOnlyEmpty").add_edge(START, END).compile()
 
     with pytest.raises(ValueError, match="requires with_model\\(\\)"):
         AgentBuilder("HybridPrompt").add_node("a", lambda s: s).with_system_prompt("hi").compile()
@@ -642,3 +664,184 @@ def test_agent_builder_model_rename_agent_node_middleware_and_dict_delta() -> No
     assert res["meta"] == {"from_prep": "1", "from_tool": "yes"}
     assert res["node_tag"] == "mw-tagged"
     assert res["messages"][-1].content == "worker-ok"
+
+
+def test_agent_builder_hybrid_additive_int_and_custom_reducers() -> None:
+    class ScoreState(State):
+        points: int = Reduce(operator.add, default=0)
+
+    class MwCountSchema(TypedDict, total=False):
+        mw_runs: Annotated[int, lambda a, b: (a or 0) + (b or 0)]
+
+    class CountMW(AgentMiddleware):
+        state_schema = MwCountSchema
+
+        def before_model(self, state: dict[str, Any]) -> dict[str, Any] | None:
+            del state
+            return {"mw_runs": 1}
+
+    @tool
+    def award_points(amount: int) -> Command[str]:
+        """Award additive points via Command update."""
+        return Command(update={"points": amount})
+
+    m1 = FakeModel(
+        script=[
+            AIMessage("", tool_calls=[{"name": "award_points", "args": {"amount": 1}, "id": "p1"}]),
+            AIMessage("worker_a_done"),
+        ]
+    )
+    m2 = FakeModel(
+        script=[
+            AIMessage("", tool_calls=[{"name": "award_points", "args": {"amount": 1}, "id": "p2"}]),
+            AIMessage("worker_b_done"),
+        ]
+    )
+
+    mw = CountMW()
+    ag = (
+        AgentBuilder("AdditiveHybrid")
+        .with_state_schema(ScoreState)
+        .add_agent_node("worker_a", model=m1, tools=[award_points], middleware=[mw])
+        .add_agent_node("worker_b", model=m2, tools=[award_points], middleware=[mw])
+        .compile()
+    )
+
+    res = ag.invoke(
+        {
+            "points": 5,
+            "mw_runs": 10,
+            "messages": [HumanMessage(content="run both workers")],
+        }
+    )
+    assert res["points"] == 7
+    assert res["mw_runs"] == 14
+    assert res["messages"][-1].content == "worker_b_done"
+
+
+def test_diff_subgraph_output_additive_and_custom_reducers() -> None:
+    def custom_list_add(a: list[str] | None, b: list[str] | None) -> list[str]:
+        return [*(a or []), *(b or [])]
+
+    def custom_int_add(a: int | None, b: int | None) -> int:
+        return (a or 0) + (b or 0)
+
+    reducers = {
+        "lst": operator.add,
+        "tup": operator.add,
+        "txt": operator.add,
+        "num_int": operator.add,
+        "num_flt": operator.add,
+        "flag": operator.add,
+        "bag": operator.or_,
+        "fbag": operator.or_,
+        "c_int": custom_int_add,
+        "c_max": max,
+        "c_lst": custom_list_add,
+    }
+    inp = {
+        "lst": [1],
+        "tup": ("a",),
+        "txt": "hi",
+        "num_int": 5,
+        "num_flt": 1.5,
+        "flag": False,
+        "bag": {"x"},
+        "fbag": frozenset({"a"}),
+        "c_int": 10,
+        "c_max": 3,
+        "c_lst": ["p"],
+    }
+    out = {
+        "lst": [1, 2],
+        "tup": ("a", "b"),
+        "txt": "hi!",
+        "num_int": 8,
+        "num_flt": 4.0,
+        "flag": True,
+        "bag": {"x", "y"},
+        "fbag": frozenset({"a", "b"}),
+        "c_int": 12,
+        "c_max": 9,
+        "c_lst": ["p", "q"],
+    }
+    delta = _diff_subgraph_output(inp, out, reducers)
+    assert delta == {
+        "lst": [2],
+        "tup": ("b",),
+        "txt": "!",
+        "num_int": 3,
+        "num_flt": 2.5,
+        "flag": True,
+        "bag": {"y"},
+        "fbag": frozenset({"b"}),
+        "c_int": 2,
+        "c_max": 9,
+        "c_lst": ["q"],
+    }
+
+    # Unchanged values are omitted cleanly
+    assert _diff_subgraph_output(inp, dict(inp), reducers) == {}
+
+
+async def test_agent_builder_hybrid_async_interrupt_resume_and_stream_subgraphs() -> None:
+    class AsyncHitlState(State):
+        trail: list[str] = []
+
+    @node(idempotent=True)
+    async def prep(state: dict[str, Any]) -> dict[str, Any]:
+        del state
+        return {"trail": ["prep"]}
+
+    @tool
+    async def ask_human(topic: str) -> str:
+        """Interrupt inside async tool."""
+        answer = interrupt({"topic": topic})
+        return f"approved:{answer}"
+
+    @node
+    async def finish(state: dict[str, Any]) -> dict[str, Any]:
+        del state
+        return {"trail": ["finish"]}
+
+    fake_async = FakeModel(
+        script=[
+            AIMessage("", tool_calls=[{"name": "ask_human", "args": {"topic": "ship"}, "id": "a1"}]),
+            AIMessage("async-confirmed"),
+        ]
+    )
+    with pytest.warns(UserWarning, match="in-memory checkpointer"):
+        saver = checkpointer("memory")
+
+    ag = (
+        AgentBuilder("AsyncHybridHITL")
+        .with_state_schema(AsyncHitlState)
+        .with_checkpointer(saver)
+        .add_node(prep)
+        .with_model(fake_async)
+        .with_tools([ask_human])
+        .add_node(finish)
+        .compile()
+    )
+
+    cfg = {"configurable": {"thread_id": "async-hybrid-1"}}
+    paused = await ag.ainvoke("ship it", config=cfg)
+    assert "__interrupt__" in paused
+
+    resumed = await ag.ainvoke(Command(resume="yes"), config=cfg)
+    assert resumed["trail"] == ["prep", "finish"]
+    assert any(
+        isinstance(m, ToolMessage) and m.content == "approved:yes" for m in resumed["messages"]
+    )
+    assert resumed["messages"][-1].content == "async-confirmed"
+
+    # Smoke check for ag.stream(..., subgraphs=True)
+    fake_stream = FakeModel(script=[AIMessage("streamed-ok")])
+    stream_ag = (
+        AgentBuilder("StreamSubgraphs")
+        .add_node("first", lambda s: {"messages": [HumanMessage(content="ping")]})
+        .with_model(fake_stream)
+        .compile()
+    )
+    chunks = list(stream_ag.stream("go", subgraphs=True))
+    assert len(chunks) >= 2
