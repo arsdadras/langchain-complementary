@@ -256,6 +256,19 @@ def dynamic_prompt(fn: Callable[[ModelRequest], str | Awaitable[str]]) -> AgentM
 
     def _wrap(request: ModelRequest, handler: ModelHandler) -> ModelResponse:
         prompt = fn(request)
+        if inspect.isawaitable(prompt):
+            if inspect.iscoroutine(prompt):
+                prompt.close()
+            raise ConfigurationError(
+                f"Async dynamic_prompt callable {getattr(fn, '__name__', repr(fn))!r} "
+                "cannot be executed synchronously; use ainvoke()/astream()."
+            )
         return handler(request.override(system_prompt=prompt))
 
-    return _FunctionalMiddleware(source_fn=fn, wrap_model_fn=_wrap)
+    async def _awrap_sync(request: ModelRequest, handler: AsyncModelHandler) -> ModelResponse:
+        prompt = fn(request)
+        if inspect.isawaitable(prompt):
+            prompt = await prompt
+        return await handler(request.override(system_prompt=prompt))
+
+    return _FunctionalMiddleware(source_fn=fn, wrap_model_fn=_wrap, awrap_model_fn=_awrap_sync)

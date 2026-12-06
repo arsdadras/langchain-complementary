@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import threading
 import time
 from collections import OrderedDict
@@ -179,6 +180,8 @@ class AutoSummarizerMiddleware(AgentMiddleware):
             assert self.summarizer_func is not None
             res = self.summarizer_func(text)
             if not isinstance(res, str):
+                if inspect.iscoroutine(res):
+                    res.close()
                 raise TypeError(
                     "Async summarizer_func cannot be called synchronously; use ainvoke()/astream()."
                 )

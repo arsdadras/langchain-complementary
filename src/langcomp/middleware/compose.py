@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
 import functools
 from collections.abc import Awaitable, Callable, Sequence
 
+from langcomp.errors import ConfigurationError
 from langcomp.middleware.base import AgentMiddleware
 from langcomp.middleware.types import (
     AsyncModelHandler,
@@ -69,21 +69,17 @@ def _compose_async_wrappers[ReqT, RespT](
 
             return _acall
 
-        sync_hook = getattr(mw, sync_hook_name)
+        mw_name = getattr(mw, "__name__", type(mw).__name__)
 
-        async def _bridged_call(request: ReqT) -> RespT:
-            loop = asyncio.get_running_loop()
+        async def _unsupported_sync_wrapper(request: ReqT) -> RespT:
+            del request
+            raise ConfigurationError(
+                f"Sync-only middleware hook {sync_hook_name!r} on {mw_name!r} cannot safely wrap async "
+                f"execution without thread-pool deadlock risk; implement {async_hook_name!r} "
+                f"(or decorate an 'async def' hook) for ainvoke()/astream()."
+            )
 
-            async def _await_next(modified_request: ReqT) -> RespT:
-                return await next_handler(modified_request)
-
-            def _sync_next(modified_request: ReqT) -> RespT:
-                future = asyncio.run_coroutine_threadsafe(_await_next(modified_request), loop)
-                return future.result()
-
-            return await asyncio.to_thread(sync_hook, request, _sync_next)
-
-        return _bridged_call
+        return _unsupported_sync_wrapper
 
     return functools.reduce(_wrap, reversed(active), core_handler)
 
@@ -104,7 +100,10 @@ def compose_async_model_wrappers(
     middlewares: Sequence[AgentMiddleware],
     core_handler: AsyncModelHandler,
 ) -> AsyncModelHandler:
-    """Compose ``awrap_model_call`` / ``wrap_model_call`` hooks into a nested async onion callable."""
+    """Compose ``awrap_model_call`` hooks into a nested async onion callable.
+
+    Sync-only ``wrap_model_call`` hooks fail fast with :class:`ConfigurationError`.
+    """
     return _compose_async_wrappers(
         middlewares, "wrap_model_call", "awrap_model_call", core_handler
     )
@@ -126,7 +125,10 @@ def compose_async_tool_wrappers(
     middlewares: Sequence[AgentMiddleware],
     core_handler: AsyncToolHandler,
 ) -> AsyncToolHandler:
-    """Compose ``awrap_tool_call`` / ``wrap_tool_call`` hooks into a nested async onion callable."""
+    """Compose ``awrap_tool_call`` hooks into a nested async onion callable.
+
+    Sync-only ``wrap_tool_call`` hooks fail fast with :class:`ConfigurationError`.
+    """
     return _compose_async_wrappers(
         middlewares, "wrap_tool_call", "awrap_tool_call", core_handler
     )

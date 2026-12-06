@@ -703,7 +703,7 @@ def test_builtin_middleware_rejects_conflicting_instance_and_kwargs() -> None:
         normalize_middleware("not-middleware")  # type: ignore[arg-type]
 
 
-async def test_async_middleware_hooks_and_bridged_sync_middleware() -> None:
+async def test_async_middleware_hooks_and_fail_fast_sync_wrappers() -> None:
     events: list[str] = []
 
     @before_agent
@@ -712,27 +712,27 @@ async def test_async_middleware_hooks_and_bridged_sync_middleware() -> None:
         events.append("abefore_agent")
 
     @before_model
-    async def a_before_model(state: Mapping[str, Any]) -> None:
+    def s_before_model(state: Mapping[str, Any]) -> None:
         del state
-        events.append("abefore_model")
+        events.append("sbefore_model")
 
     @dynamic_prompt
-    async def a_prompt(req: ModelRequest) -> str:
+    def s_prompt(req: ModelRequest) -> str:
         del req
-        events.append("aprompt")
-        return "async-system"
+        events.append("sprompt")
+        return "sync-dynamic-system"
 
     @wrap_model_call
-    def sync_outer(req: ModelRequest, handler: ModelHandler) -> ModelResponse:
-        events.append("sync_outer_in")
-        resp = handler(req)
-        events.append("sync_outer_out")
+    async def a_wrap_model(req: ModelRequest, handler: Any) -> ModelResponse:
+        events.append("awrap_in")
+        resp = await handler(req)
+        events.append("awrap_out")
         return resp
 
     @after_model
-    async def a_after_model(state: Mapping[str, Any]) -> None:
+    def s_after_model(state: Mapping[str, Any]) -> None:
         del state
-        events.append("aafter_model")
+        events.append("safter_model")
 
     @after_agent
     async def a_after_agent(state: Mapping[str, Any]) -> None:
@@ -741,6 +741,10 @@ async def test_async_middleware_hooks_and_bridged_sync_middleware() -> None:
 
     async def async_policy(_name: str, args: dict[str, Any]) -> bool:
         return args.get("text") != "forbidden"
+
+    async def async_summary(text: str) -> str:
+        events.append("asummary")
+        return f"SUM({len(text)})"
 
     fake = FakeModel(
         script=[
@@ -753,26 +757,99 @@ async def test_async_middleware_hooks_and_bridged_sync_middleware() -> None:
         tools=[echo_tool],
         middleware=[
             a_before_agent,
-            a_before_model,
-            a_prompt,
-            sync_outer,
-            a_after_model,
+            s_before_model,
+            s_prompt,
+            a_wrap_model,
+            s_after_model,
             a_after_agent,
             ContextBufferMiddleware(max_messages=10),
+            AutoSummarizerMiddleware(
+                trigger_threshold=2,
+                keep_recent=1,
+                summarizer_func=async_summary,
+            ),
             ToolGuardMiddleware(max_retries=2, retry_delay_seconds=0.0),
             ApprovalGateMiddleware(ApprovalGate(approval_func=async_policy)),
         ],
     )
     result = await ag.ainvoke("hi async")
     assert result["messages"][-1].content == "final-async"
-    assert fake.calls[0][0] == SystemMessage("async-system")
+    assert fake.calls[0][0] == SystemMessage("sync-dynamic-system")
     assert events[0] == "abefore_agent"
     assert events[-1] == "aafter_agent"
-    assert "aprompt" in events
-    assert "sync_outer_in" in events
-    assert "sync_outer_out" in events
+    assert "sbefore_model" in events
+    assert "sprompt" in events
+    assert "awrap_in" in events
+    assert "awrap_out" in events
+    assert "safter_model" in events
+    assert "asummary" in events
+
+    # Sync-only @wrap_model_call works in sync invoke() but fails fast in async ainvoke()
+    @wrap_model_call
+    def sync_only_model_wrap(req: ModelRequest, handler: ModelHandler) -> ModelResponse:
+        return handler(req)
+
+    ag_sync_model = create_agent(
+        FakeModel(script=["sync-ok", "async-should-fail"]),
+        middleware=[sync_only_model_wrap],
+    )
+    assert ag_sync_model.invoke("hi")["messages"][-1].content == "sync-ok"
+    with pytest.raises(ConfigurationError, match="deadlock") as exc_model:
+        await ag_sync_model.ainvoke("hi")
+    assert "awrap_model_call" in str(exc_model.value)
+
+    # Sync-only @wrap_tool_call works in sync invoke() but fails fast in async ainvoke()
+    @wrap_tool_call
+    def sync_only_tool_wrap(req: ToolCallRequest, handler: ToolHandler) -> ToolCallResponse:
+        return handler(req)
+
+    ag_sync_tool = create_agent(
+        FakeModel(
+            script=[
+                AIMessage("", tool_calls=[{"id": "c1", "name": "echo_tool", "args": {"text": "ok"}}]),
+                AIMessage("sync-tool-ok"),
+                AIMessage("", tool_calls=[{"id": "c2", "name": "echo_tool", "args": {"text": "ok"}}]),
+                AIMessage("async-should-fail"),
+            ]
+        ),
+        tools=[echo_tool],
+        middleware=[sync_only_tool_wrap],
+    )
+    assert ag_sync_tool.invoke("hi")["messages"][-1].content == "sync-tool-ok"
+    with pytest.raises(ConfigurationError, match="deadlock") as exc_tool:
+        await ag_sync_tool.ainvoke("hi")
+    assert "awrap_tool_call" in str(exc_tool.value)
+
+    # Custom AgentMiddleware subclass overriding only wrap_model_call fails fast in ainvoke()
+    class CustomSyncModelMiddleware(AgentMiddleware):
+        def wrap_model_call(self, request: ModelRequest, handler: ModelHandler) -> ModelResponse:
+            return handler(request)
+
+    ag_custom_sync = create_agent(
+        FakeModel(script=["custom-sync-ok", "custom-async-fail"]),
+        middleware=[CustomSyncModelMiddleware()],
+    )
+    assert ag_custom_sync.invoke("hi")["messages"][-1].content == "custom-sync-ok"
+    with pytest.raises(ConfigurationError, match="deadlock") as exc_custom:
+        await ag_custom_sync.ainvoke("hi")
+    assert "awrap_model_call" in str(exc_custom.value)
+
+    # Async @dynamic_prompt also works in ainvoke()
+    @dynamic_prompt
+    async def a_prompt(req: ModelRequest) -> str:
+        del req
+        return "async-dynamic-system"
+
+    fake_aprompt = FakeModel(script=["ok-aprompt"])
+    ag_aprompt = create_agent(fake_aprompt, middleware=[a_prompt])
+    await ag_aprompt.ainvoke("hi")
+    assert fake_aprompt.calls[0][0] == SystemMessage("async-dynamic-system")
 
     # Async hook called synchronously fails cleanly with ConfigurationError
+    @before_model
+    async def a_before_model(state: Mapping[str, Any]) -> None:
+        del state
+
     ag_sync_fail = create_agent(FakeModel(script=["x"]), middleware=[a_before_model])
     with pytest.raises(ConfigurationError, match="cannot be executed synchronously"):
         ag_sync_fail.invoke("hi")
@@ -936,11 +1013,18 @@ async def test_async_auto_summarizer_cache_and_async_tool_guard_fallback() -> No
     assert isinstance(sent[0], SystemMessage)
     assert "ASYNC_SUM(" in str(sent[0].content)
 
-    # Sync invoke() with uncached history and async summarizer_func raises TypeError
+    # Sync invoke() with uncached history and async summarizer_func raises TypeError without unawaited-coroutine RuntimeWarning
+    import gc
+    import warnings
+
     ag_sync = create_agent(model=FakeModel(script=["sync"]), middleware=[mw])
     uncached_hist = [HumanMessage("sync-1"), HumanMessage("sync-2"), HumanMessage("sync-3")]
-    with pytest.raises(TypeError, match="Async summarizer_func"):
-        ag_sync.invoke(uncached_hist)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        with pytest.raises(TypeError, match="Async summarizer_func"):
+            ag_sync.invoke(uncached_hist)
+        gc.collect()
+    assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
 
     # Async ToolGuardMiddleware retries async-failing @tool and returns fallback
     flaky_calls = 0
