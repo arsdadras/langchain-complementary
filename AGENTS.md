@@ -6,6 +6,7 @@ This is **`langcomp`** — a lightweight, developer-friendly complementary frame
 
 - **Language / framework:** Python 3.14+, `langchain-core`, `langgraph`, `pydantic` v2 (optional extras: `google`, `openai`, `sqlite`, `postgres`, `deepagents`, `visualizer`)
 - **Package layout:** `src/langcomp/` (`core/`, `middleware/`, `models/`, `memory/`, `tools/`, `swarm/`, `devtools/`, `errors.py`, `persistence.py`, `testing.py`)
+- **Architecture & roadmap handoff:** Read [`docs/ARCHITECTURE_AND_ROADMAP.md`](./docs/ARCHITECTURE_AND_ROADMAP.md) first for the full `v0.3.0` architecture, hard-won invariants/pitfalls, and `v0.4.0`–`v1.0.0` production roadmap.
 - **Package manager:** `uv` (`pyproject.toml`, `uv.lock`)
 - **Test runner:** `uv run pytest -v` (coverage: `uv run pytest --cov=langcomp --cov-report=term-missing`)
 - **Lint / typecheck tools:** `uv run ruff check src tests examples` and `mypy src`
